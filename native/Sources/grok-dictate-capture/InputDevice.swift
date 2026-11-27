@@ -50,7 +50,7 @@ enum InputDeviceInfo {
         return useBuiltIn ? builtIn : nil
     }
 
-    private static func defaultInputDevice() -> AudioDeviceID? {
+    static func defaultInputDevice() -> AudioDeviceID? {
         var device = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
