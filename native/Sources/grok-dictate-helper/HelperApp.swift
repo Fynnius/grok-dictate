@@ -32,7 +32,7 @@ final class HelperApp {
     private var workspace: WorkspaceMonitor?
     private var router: CommandRouter?
     private var insertion: BackgroundInsertion?
-    private var outputMute: SystemOutputMute?
+    private var outputMute: OutputMuting?
     private var pasteInserter: PasteInserter?
     private var stdoutIsBroken = false
     private var isShuttingDown = false
@@ -96,12 +96,11 @@ final class HelperApp {
         let insertion = BackgroundInsertion(ladder: ladder)
         self.insertion = insertion
 
-        let outputMute = SystemOutputMute { [weak self] level, message in
+        let muteLog: (LogLevel, String) -> Void = { [weak self] level, message in
             self?.emit(.log(level: level, message: message))
         }
-        // A previous process may have died muted. Restore before we do anything
-        // else — leaving the user muted is the worst bug in this pass.
-        outputMute.unmute()
+        let outputMute: OutputMuting =
+            settings.dryRun ? DryRunOutputMute(log: muteLog) : SystemOutputMute(log: muteLog)
         self.outputMute = outputMute
 
         router = CommandRouter(
@@ -117,6 +116,12 @@ final class HelperApp {
 
         // First frame, before anything that might warn (contract §2).
         emit(.ready(version: helperVersion, caps: [.paste, .ax, .unicode]))
+
+        // A previous process may have died muted — leaving the user muted is the
+        // worst bug in this pass. Straight after `ready` rather than before it,
+        // because a restore logs and nothing may precede `ready`; stdin is not
+        // read until the end of `start()`, so no command can arrive first.
+        outputMute.unmute()
 
         if settings.dryRun {
             emit(

@@ -286,6 +286,8 @@ Restore output after `mute_output`. Idempotent: a helper that did not mute, whos
 
 Signal handlers and process-exit restore the same snapshot; a lock file on disk is the belt for `SIGKILL`.
 
+**The lock is per user, not per process, so it records its owner's pid (2026-11-27).** The installed app, a dev build and a test run all read the same file. A helper restores a lock only when its owner is no longer running, and never mutes over a running helper's lock; before this, any second helper unmuted the live app mid-dictation. The launch-time restore runs after `ready`, because it logs. Under `GROK_DICTATE_HELPER_DRY_RUN` both commands are logged and ignored: no CoreAudio call, no lock file.
+
 ---
 
 ## 4. Lifecycle
