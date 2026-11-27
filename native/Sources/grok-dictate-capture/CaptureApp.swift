@@ -6,6 +6,13 @@ final class CaptureApp {
     private let dryRun: Bool
     private let reader = LineReader()
     private let engine = CaptureEngine()
+    /// Every stdout write goes through here. Chunks are written from the tap
+    /// thread and everything else from main; a chunk frame (~4.3 KB) is over
+    /// `PIPE_BUF`, so two unserialised writers can interleave inside a frame
+    /// when the pipe is full. Synchronous, so a frame is on the pipe before
+    /// `emit` returns — the drain ordering below depends on that.
+    private let stdoutQueue = DispatchQueue(label: "grok-dictate-capture.stdout")
+    /// Only touched on `stdoutQueue`.
     private var stdoutIsBroken = false
     private var isShuttingDown = false
     private var sessionId: String?
@@ -176,12 +183,21 @@ final class CaptureApp {
     }
 
     private func emit(_ frame: CaptureFrame) {
-        guard !stdoutIsBroken else { return }
         guard let data = frame.encoded().data(using: .utf8) else { return }
-        do {
-            try FileHandle.standardOutput.write(contentsOf: data)
-        } catch {
-            stdoutIsBroken = true
+        let justBroke = stdoutQueue.sync { () -> Bool in
+            guard !stdoutIsBroken else { return false }
+            do {
+                try FileHandle.standardOutput.write(contentsOf: data)
+                return false
+            } catch {
+                stdoutIsBroken = true
+                return true
+            }
+        }
+        guard justBroke else { return }
+        // On main, not here: the tap thread calls `emit` while holding the
+        // engine's lock, which `stop` takes.
+        DispatchQueue.main.async { [engine] in
             logStderr("stdout closed, exiting")
             _ = engine.stop(dropTail: true)
             exit(0)
