@@ -258,9 +258,11 @@ final class AXInserter: AccessibilityInserting {
             log(
                 .warn,
                 "\(target) accepted an AX write and discarded it — \(evidence). Falling through "
-                    + "to Unicode injection; the text is not lost"
+                    + "to the next tier; the text is not lost"
             )
-            return .failed(
+            // `.notLanded`, not `.failed`: the ladder pastes after this one
+            // rather than typing (`InsertionLadder`, the discarded-write rule).
+            return .notLanded(
                 reason:
                     "via the \(route), kAXSelectedTextAttribute reported settable and the write "
                     + "returned kAXErrorSuccess, but \(evidence)"

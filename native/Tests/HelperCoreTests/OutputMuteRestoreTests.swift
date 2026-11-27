@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import HelperCore
@@ -100,5 +101,60 @@ struct OutputMuteRestoreTests {
         #expect(OutputMuteRestore.isLegacyNumericID("BuiltInSpeakerDevice") == false)
         #expect(OutputMuteRestore.isLegacyNumericID("87"))
         #expect(OutputMuteRestore.isLegacyNumericID("") == false)
+    }
+
+    // MARK: - Lock owner
+
+    private func lock(owner: Int32?) -> OutputMuteSnapshot {
+        OutputMuteSnapshot(
+            deviceUID: "BuiltInSpeakerDevice", method: .mute, previousMute: false, ownerPid: owner)
+    }
+
+    @Test("a running helper's lock is left alone")
+    func liveOwnerKeepsItsLock() {
+        // The bug: a test run's helper launched while the app was recording,
+        // restored the app's lock and unmuted the user mid-dictation.
+        var asked: [Int32] = []
+        let owner = OutputMuteRestore.ownerOfLock(
+            lock(owner: 500), currentPid: 900, isAlive: { asked.append($0); return true })
+        #expect(owner == .liveProcess(pid: 500))
+        #expect(asked == [500])
+    }
+
+    @Test("a dead helper's lock is restored")
+    func deadOwnerIsAbandoned() {
+        let owner = OutputMuteRestore.ownerOfLock(
+            lock(owner: 500), currentPid: 900, isAlive: { _ in false })
+        #expect(owner == .abandoned)
+    }
+
+    @Test("a lock from before owner pids is restored, as that build would have")
+    func legacyLockIsAbandoned() throws {
+        // Decoded from the exact shape the previous build wrote, so the missing
+        // field is proven to decode rather than to throw and strand the lock.
+        let json = #"{"deviceUID":"BuiltInSpeakerDevice","method":"mute","previousMute":false}"#
+        let legacy = try JSONDecoder().decode(OutputMuteSnapshot.self, from: Data(json.utf8))
+        #expect(legacy.ownerPid == nil)
+        let owner = OutputMuteRestore.ownerOfLock(
+            legacy, currentPid: 900, isAlive: { _ in Issue.record("no pid to ask about"); return true })
+        #expect(owner == .abandoned)
+    }
+
+    @Test("a lock carrying this process's own pid is a dead helper's, not ours")
+    func reusedPidIsAbandoned() {
+        // This process would be holding the snapshot in memory if it had muted,
+        // so a lock with its pid on disk was left by a helper whose pid was
+        // reused. Asking `kill(pid, 0)` would answer "alive" — about ourselves.
+        let owner = OutputMuteRestore.ownerOfLock(
+            lock(owner: 900), currentPid: 900, isAlive: { _ in true })
+        #expect(owner == .abandoned)
+    }
+
+    @Test("the owner pid survives the round trip through the lock file")
+    func ownerPidRoundTrips() throws {
+        let written = lock(owner: 4242)
+        let read = try JSONDecoder().decode(
+            OutputMuteSnapshot.self, from: JSONEncoder().encode(written))
+        #expect(read == written)
     }
 }

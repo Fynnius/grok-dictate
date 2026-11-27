@@ -13,7 +13,10 @@
  *
  * Two environment variables keep this safe to run unattended:
  *   - `GROK_DICTATE_HELPER_DRY_RUN` — nothing is ever typed into whatever
- *     window happens to be open while the suite runs.
+ *     window happens to be open while the suite runs, and the machine's audio
+ *     output is never muted or unmuted: the helper neither touches CoreAudio
+ *     nor reads the shared mute lock, so a run during a live dictation cannot
+ *     unmute the installed app's recording.
  *   - `GROK_DICTATE_HELPER_NO_TAP` — no event tap is attempted, so macOS
  *     cannot raise a TCC prompt and block the run on a modal dialog.
  */
@@ -339,5 +342,25 @@ describe.skipIf(!lookup.found)('the built helper binary', () => {
     if (result.type !== 'insert_result') throw new Error('unreachable');
     expect(result.tier).toBe('none');
     expect(result.ok).toBe(false);
+  });
+
+  it('leaves the output alone under a dry run', async () => {
+    // The guarantee the header promises. Before it held, a test helper restored
+    // the installed app's mute lock at launch and unmuted the user
+    // mid-dictation.
+    const h = start();
+    await h.waitForFrame((f) => f.type === 'ready', 'ready');
+    h.sendRaw(JSON.stringify({ v: 1, type: 'mute_output' }));
+    h.sendRaw(JSON.stringify({ v: 1, type: 'unmute_output' }));
+    for (const command of ['mute_output', 'unmute_output']) {
+      await h.waitForFrame(
+        (f) => f.type === 'log' && f.msg.startsWith(`${command}: dry run`),
+        `the ${command} dry-run line`,
+      );
+    }
+    const touched = h.frames.filter(
+      (f) => f.type === 'log' && /hardware mute|volume to 0|restored/.test(f.msg),
+    );
+    expect(touched).toEqual([]);
   });
 });

@@ -37,17 +37,26 @@ final class SecureInputMonitor {
 
     private let tracker = ChangeTracker<State>()
     private let onChange: (Bool, SecureInputHolder?) -> Void
+    /// Every tick, after `onChange`, with whether Secure Input is on. The one
+    /// 1 s timer in this process, lent to the questions that are asked at the
+    /// same rate (`HelperApp.recheckHotkeyWhileDead`).
+    private let onPoll: (Bool) -> Void
     private var timer: Timer?
 
-    init(onChange: @escaping (Bool, SecureInputHolder?) -> Void) {
+    init(
+        onChange: @escaping (Bool, SecureInputHolder?) -> Void,
+        onPoll: @escaping (Bool) -> Void = { _ in }
+    ) {
         self.onChange = onChange
+        self.onPoll = onPoll
     }
 
     var isEnabled: Bool { IsSecureEventInputEnabled() }
 
     func start(pollInterval: TimeInterval) {
         let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
-            self?.publishIfChanged()
+            guard let self else { return }
+            self.onPoll(self.publishIfChanged())
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -63,11 +72,16 @@ final class SecureInputMonitor {
         timer = nil
     }
 
-    private func publishIfChanged() {
+    /// Returns whether Secure Input is on, so the tick can pass it along
+    /// without asking the system twice.
+    @discardableResult
+    private func publishIfChanged() -> Bool {
         let enabled = isEnabled
         let holder = enabled ? Self.currentHolder() : nil
-        guard let changed = tracker.observe(State(enabled: enabled, holder: holder)) else { return }
-        onChange(changed.enabled, changed.holder)
+        if let changed = tracker.observe(State(enabled: enabled, holder: holder)) {
+            onChange(changed.enabled, changed.holder)
+        }
+        return enabled
     }
 
     /// Who macOS reports is holding Secure Input right now.

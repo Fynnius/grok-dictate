@@ -53,6 +53,8 @@ First frame after start-up. `caps` lists the insertion tiers this build can actu
 
 `ts` is milliseconds since the Unix epoch from the helper's clock. Same machine as the app, so no skew correction; it exists to measure hold duration.
 
+**A `ptt_up` can arrive without a matching event (2026-11-27).** When the tap is re-armed or (re)installed, the helper reads Fn from the session's live modifier state. If it had reported Fn down and Fn is now up, it sends `ptt_up` then, with `ts` at the moment it noticed: the release happened while the tap could not see it. If Fn is found held at install, a later release is reported as `ptt_up` even though this helper never sent `ptt_down` (a helper restarted mid-hold). The app must treat a `ptt_up` outside a hold recording as a no-op, which it already does.
+
 **`retry_insert` re-runs the ladder against `lastTranscript`.** `route` is the current `insertMethod`; it is not a clipboard _read_, but under `auto`/`paste` it may write a promise the same way a normal insert does.
 
 **Fn/Fn+Space disambiguation is the app's problem, not the helper's.** The helper reports both `ptt_down` and a subsequent `toggle` verbatim. : the mic opens immediately on `ptt_down` and the WebSocket handshake window doubles as the disambiguation window — a timer before opening the mic would clip the first word.
@@ -110,7 +112,10 @@ rather than fatal.
 | `hotkeyActive`  | A `CGEventTap` is installed **and enabled right now** — the honest question, since Secure Input tears the tap down system-wide while Accessibility stays granted (§4.6). |
 
 The helper also **retries the tap** on the same poll: granting Accessibility to
-a running app is enough, with no restart.
+a running app is enough, with no restart. The poll is the 1 s Secure Input
+timer, and it re-checks on every tick while the hotkey is dead (outside Secure
+Input). Until 2026-11-27 it re-checked only when Secure Input changed, so a
+grant did nothing until a relaunch.
 
 ### `insert_result`
 
@@ -222,6 +227,8 @@ Run the insertion ladder. `id` must be unique per request; the helper answers wi
 
    > **A third, from Phase 5: the `AXError` is not evidence.** Arc's web content (`company.thebrowser.Browser`) reports the attribute as settable, returns `kAXErrorSuccess`, and discards the write — 13.8 s of dictation, an 11 ms insert, a green "Inserted" pill and nothing on screen. So the tier now reads `kAXSelectedTextRange` immediately before and immediately after the write and requires the caret to have moved forward. If it did not move, or if either read fails, the tier **declines** and the ladder falls through to Unicode injection: a false decline costs ~140 ms, a missed lie costs the user their words. The before-read happens before the write, so an element that cannot be verified is never written to and the fall-through cannot duplicate text. `native/Sources/HelperCore/AXWriteVerification.swift` carries the reasoning; `--probe-ax` prints every input to the decision for any app you point it at.
 
+   > **A fourth, 2026-11-27: a discarded write goes to paste.** When the caret provably did not move, the target has shown that it ignores AX, which is stronger evidence than the static xterm.js signature in step 0. Under `auto` the ladder now tries **paste** next and types only if nothing reads the pasteboard. A cmux build that stopped matching the signature had three short dictations typed into xterm.js this way, which is the drop the paste tier exists to avoid. Under `type` it still types, because that route never touches the clipboard. Any other AX decline (not settable, an `AXError`, a caret that could not be read) still goes straight to Unicode injection.
+
 3. **Unicode injection** — `CGEventKeyboardSetUnicodeString`, chunked at 200 UTF-16 units, posted back to back.
 
    > **The chunk size was 20 until 2026-09-06, and it was folklore.** The number came from 2015-era reports against Quicksilver and Qt that the call truncates. `--probe-chunk` sets N units on a real event and reads them back: no truncation at 20, 200, 1,000 or 2,000 on macOS 26.6. 200 is FluidVoice's value and gives 10× fewer events for the same text. Measured for the API, **not** for any particular target — whether an application accepts a 200-unit event is a different question, The knob that used to sweep it without a rebuild went with the rest of the August measurement scaffolding, so re-measuring means changing `TextChunker.defaultMaxUTF16Units` and rebuilding. Grapheme-safe splitting is unchanged.
@@ -285,6 +292,8 @@ Must not delay capture: the app sends this _after_ the microphone is open and _a
 Restore output after `mute_output`. Idempotent: a helper that did not mute, whose snapshot no longer matches the live device, or whose lock file is absent is a no-op. Sent on every session exit (release, Esc, error, timeout, supersede, quit) and defensively when the app starts, in case the previous helper died muted.
 
 Signal handlers and process-exit restore the same snapshot; a lock file on disk is the belt for `SIGKILL`.
+
+**The lock is per user, not per process, so it records its owner's pid (2026-11-27).** The installed app, a dev build and a test run all read the same file. A helper restores a lock only when its owner is no longer running, and never mutes over a running helper's lock; before this, any second helper unmuted the live app mid-dictation. The launch-time restore runs after `ready`, because it logs. Under `GROK_DICTATE_HELPER_DRY_RUN` both commands are logged and ignored: no CoreAudio call, no lock file.
 
 ---
 

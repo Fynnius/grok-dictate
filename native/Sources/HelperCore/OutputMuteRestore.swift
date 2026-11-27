@@ -7,24 +7,44 @@
 /// The load-bearing rule: **restore the device we muted**, not whatever is
 /// default now. A default-output change mid-recording used to drop the lock
 /// and return, leaving the original device muted with nothing to retry.
+///
+/// The second rule: **restore only what nobody else will.** The lock lives at
+/// one per-user path, so every helper on the machine — the installed app, a
+/// dev build, the TypeScript conformance test — reads the same file. See
+/// `ownerOfLock`.
 
 public struct OutputMuteSnapshot: Codable, Equatable, Sendable {
     public var deviceUID: String
     public var method: OutputMuteMethod
     public var previousMute: Bool?
     public var previousVolume: Float?
+    /// The pid of the helper that muted. `nil` in a lock written before
+    /// 2026-11-27, which carried no owner.
+    public var ownerPid: Int32?
 
     public init(
         deviceUID: String,
         method: OutputMuteMethod,
         previousMute: Bool? = nil,
-        previousVolume: Float? = nil
+        previousVolume: Float? = nil,
+        ownerPid: Int32? = nil
     ) {
         self.deviceUID = deviceUID
         self.method = method
         self.previousMute = previousMute
         self.previousVolume = previousVolume
+        self.ownerPid = ownerPid
     }
+}
+
+/// Who is responsible for restoring a lock this process found on disk.
+public enum OutputMuteLockOwner: Equatable, Sendable {
+    /// Another helper that is still running muted the output. Restoring it
+    /// would unmute the user in the middle of that helper's recording.
+    case liveProcess(pid: Int32)
+    /// Nobody is left to restore it: the owner died muted, or the lock
+    /// predates owner pids.
+    case abandoned
 }
 
 public enum OutputMuteMethod: String, Codable, Sendable {
@@ -106,6 +126,32 @@ public enum OutputMuteRestore {
         case .retryLater:
             return false
         }
+    }
+
+    /// Whose lock is this, for a process that does **not** hold a snapshot of
+    /// its own in memory?
+    ///
+    /// The bug this exists for: helper launch used to restore any lock it found,
+    /// so a second helper — a test run, a dev build — unmuted the live app's
+    /// output mid-dictation and deleted its lock. Now only a dead owner's lock
+    /// is restored.
+    ///
+    /// A lock carrying this process's own pid was not written by this process,
+    /// because this process would be holding the snapshot: it belongs to a
+    /// helper that died and whose pid has since been reused by this one.
+    /// A lock with no pid is from a build before owners were recorded, and
+    /// restoring it is what that build would have done.
+    ///
+    /// `isAlive` is asked only about a foreign pid. The executable answers it
+    /// with `kill(pid, 0)`, so a pid reused by an unrelated process reads as
+    /// alive; it also checks the process name to narrow that.
+    public static func ownerOfLock(
+        _ snapshot: OutputMuteSnapshot,
+        currentPid: Int32,
+        isAlive: (Int32) -> Bool
+    ) -> OutputMuteLockOwner {
+        guard let owner = snapshot.ownerPid, owner != currentPid else { return .abandoned }
+        return isAlive(owner) ? .liveProcess(pid: owner) : .abandoned
     }
 
     /// Numeric AudioDeviceID strings from the first mute build. Real device

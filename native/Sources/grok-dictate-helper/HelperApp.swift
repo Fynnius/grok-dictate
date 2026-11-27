@@ -8,8 +8,9 @@
 /// by `BackgroundInsertion`, because a tier that waits (the paste tier waits for
 /// a read receipt; injection used to pace itself between chunks) would stall the
 /// tap callback on the main thread long enough for macOS to disable the tap.
-/// Results hop back to main before being emitted, so stdout has exactly one
-/// writer and frame order is preserved (contract §1).
+/// Results hop back to main before being emitted, so frame order is preserved
+/// (contract §1). The tiers' own `log` lines are emitted from the insertion
+/// queue, so `emit` serialises every stdout write on one queue of its own.
 ///
 /// The paste tier hops back the *other* way for two short moments — promised
 /// pasteboard data is serviced by AppKit on the main run loop, so publishing and
@@ -27,13 +28,18 @@ final class HelperApp {
     private let reader = LineReader()
 
     private var tap: EventTapController?
+    /// The last install error reported, so a retry that fails the same way
+    /// stays quiet. Cleared by a successful install.
+    private var lastTapInstallFailure: String?
     private let permissions = ChangeTracker<Permissions>()
     private var secureInput: SecureInputMonitor?
     private var workspace: WorkspaceMonitor?
     private var router: CommandRouter?
     private var insertion: BackgroundInsertion?
-    private var outputMute: SystemOutputMute?
+    private var outputMute: OutputMuting?
     private var pasteInserter: PasteInserter?
+    /// Every stdout write, and `stdoutIsBroken`, belong to this queue. See `emit`.
+    private let stdoutQueue = DispatchQueue(label: "com.grokdictate.helper.stdout")
     private var stdoutIsBroken = false
     private var isShuttingDown = false
 
@@ -96,12 +102,11 @@ final class HelperApp {
         let insertion = BackgroundInsertion(ladder: ladder)
         self.insertion = insertion
 
-        let outputMute = SystemOutputMute { [weak self] level, message in
+        let muteLog: (LogLevel, String) -> Void = { [weak self] level, message in
             self?.emit(.log(level: level, message: message))
         }
-        // A previous process may have died muted. Restore before we do anything
-        // else — leaving the user muted is the worst bug in this pass.
-        outputMute.unmute()
+        let outputMute: OutputMuting =
+            settings.dryRun ? DryRunOutputMute(log: muteLog) : SystemOutputMute(log: muteLog)
         self.outputMute = outputMute
 
         router = CommandRouter(
@@ -117,6 +122,12 @@ final class HelperApp {
 
         // First frame, before anything that might warn (contract §2).
         emit(.ready(version: helperVersion, caps: [.paste, .ax, .unicode]))
+
+        // A previous process may have died muted — leaving the user muted is the
+        // worst bug in this pass. Straight after `ready` rather than before it,
+        // because a restore logs and nothing may precede `ready`; stdin is not
+        // read until the end of `start()`, so no command can arrive first.
+        outputMute.unmute()
 
         if settings.dryRun {
             emit(
@@ -147,15 +158,20 @@ final class HelperApp {
         installTap()
         publishPermissionsIfChanged()
 
-        let secureInput = SecureInputMonitor { [weak self] enabled, holder in
-            self?.emit(.secureInput(enabled: enabled, holder: holder))
-            // Secure Input tears the tap down system-wide (§4.6), so the
-            // hotkey's liveness changes with it.
-            self?.publishPermissionsIfChanged()
-            if enabled {
-                self?.emit(.log(level: .warn, message: Self.secureInputWarnMessage(holder: holder)))
+        let secureInput = SecureInputMonitor(
+            onChange: { [weak self] enabled, holder in
+                self?.emit(.secureInput(enabled: enabled, holder: holder))
+                // Secure Input tears the tap down system-wide (§4.6), so the
+                // hotkey's liveness changes with it.
+                self?.publishPermissionsIfChanged()
+                if enabled {
+                    self?.emit(.log(level: .warn, message: Self.secureInputWarnMessage(holder: holder)))
+                }
+            },
+            onPoll: { [weak self] secureInputActive in
+                self?.recheckHotkeyWhileDead(secureInputActive: secureInputActive)
             }
-        }
+        )
         secureInput.start(pollInterval: settings.secureInputPollInterval)
         self.secureInput = secureInput
 
@@ -211,7 +227,10 @@ final class HelperApp {
     ///
     /// This rides the Secure Input timer rather than adding one: the two
     /// questions are asked at the same rate and answered by the same thread,
-    /// and a second timer would be a second thing to get wrong.
+    /// and a second timer would be a second thing to get wrong. Until
+    /// 2026-11-27 it only ran on a Secure Input *change*, so after a grant the
+    /// hotkey stayed dead until a relaunch; `recheckHotkeyWhileDead` is the
+    /// per-tick call that was missing.
     private func publishPermissionsIfChanged() {
         let trusted = isAccessibilityTrusted()
 
@@ -231,6 +250,20 @@ final class HelperApp {
         emit(
             .permissions(accessibility: changed.accessibility, hotkeyActive: changed.hotkeyActive)
         )
+    }
+
+    /// The 1 s tick, while the hotkey is not working.
+    ///
+    /// Runs while the tap is missing or disabled, and for one more tick after it
+    /// comes back so the recovery is published too. A healthy hotkey costs one
+    /// Mach-port query here and no Accessibility check. Skipped while Secure
+    /// Input is on: the tap cannot work then, retrying it every second would
+    /// only log, and `onChange` already calls `publishPermissionsIfChanged` on
+    /// both edges.
+    private func recheckHotkeyWhileDead(secureInputActive: Bool) {
+        guard !secureInputActive else { return }
+        guard tap?.isEnabled != true || permissions.current?.hotkeyActive != true else { return }
+        publishPermissionsIfChanged()
     }
 
     private func installTap() {
@@ -260,6 +293,7 @@ final class HelperApp {
         do {
             try controller.install(watchdogInterval: settings.tapWatchdogInterval)
             tap = controller
+            lastTapInstallFailure = nil
             emit(.log(level: .info, message: "event tap installed"))
         } catch {
             // Deliberately not fatal. The app still needs a helper that can
@@ -267,6 +301,10 @@ final class HelperApp {
             // take those down too, and would replace a specific, actionable
             // message with a process that vanishes.
             let detail = (error as? EventTapController.InstallError)?.description ?? "\(error)"
+            // Once per distinct failure: the 1 s recheck retries the install,
+            // and the same error every second would bury everything else.
+            guard detail != lastTapInstallFailure else { return }
+            lastTapInstallFailure = detail
             emit(.log(level: .error, message: "the hotkey is not active — \(detail)"))
         }
     }
@@ -327,21 +365,31 @@ final class HelperApp {
 
     /// The single writer. Contract §1: "The helper must not write anything to
     /// stdout that is not a frame."
+    ///
+    /// Called from main *and* from the insertion queue — the tiers log while
+    /// they work — so every write goes through `stdoutQueue`. Without it two
+    /// frames could interleave once the pipe is full and a write is split, and
+    /// `stdoutIsBroken` was a flag two threads read and wrote. `sync`, so a
+    /// frame is on the wire when `emit` returns, as before.
     func emit(_ frame: HelperFrame) {
-        guard !stdoutIsBroken else { return }
         guard let data = frame.encoded().data(using: .utf8) else { return }
-        do {
-            try FileHandle.standardOutput.write(contentsOf: data)
-        } catch {
-            // The app is gone or its pipe is closed. Stop writing — with
-            // SIGPIPE ignored this would otherwise repeat on every frame — and
-            // leave through the same door as an EOF on stdin.
-            stdoutIsBroken = true
-            FileHandle.standardError.write(
-                Data("grok-dictate-helper: stdout closed, exiting\n".utf8)
-            )
-            exitCleanly(code: 0)
+        let brokeNow: Bool = stdoutQueue.sync {
+            guard !stdoutIsBroken else { return false }
+            do {
+                try FileHandle.standardOutput.write(contentsOf: data)
+                return false
+            } catch {
+                // The app is gone or its pipe is closed. Stop writing — with
+                // SIGPIPE ignored this would otherwise repeat on every frame.
+                stdoutIsBroken = true
+                return true
+            }
         }
+        guard brokeNow else { return }
+        // Leave through the same door as an EOF on stdin, on main, where
+        // everything `shutdown` touches lives.
+        FileHandle.standardError.write(Data("grok-dictate-helper: stdout closed, exiting\n".utf8))
+        DispatchQueue.main.async { [weak self] in self?.exitCleanly(code: 0) }
     }
 
     private func exitCleanly(code: Int32) -> Never {

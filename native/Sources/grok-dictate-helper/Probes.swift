@@ -460,6 +460,10 @@ enum Probes {
             report("a probe — that is how an application that lies gets caught.")
         } else if trusted {
             report("The insertion ladder would report tier: ax, ok: true — correctly.")
+        } else if verdict.isDiscardedWrite {
+            report("The insertion ladder would DECLINE and try the paste tier next (Unicode injection")
+            report("if insertMethod is type, or if nothing reads the pasteboard).")
+            report("Set GROK_DICTATE_AX_VERIFY=0 to see the pre-Phase-5 behaviour: ok: true, no text.")
         } else {
             report("The insertion ladder would DECLINE and fall through to Unicode injection.")
             report("Set GROK_DICTATE_AX_VERIFY=0 to see the pre-Phase-5 behaviour: ok: true, no text.")

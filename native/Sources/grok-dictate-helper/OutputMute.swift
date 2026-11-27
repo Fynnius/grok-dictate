@@ -12,6 +12,12 @@
 /// SIGTERM path also restore. SIGKILL cannot run code; the next launch and
 /// the app's defensive `unmute_output` on helper-ready cover it.
 ///
+/// **Only a dead owner's lock.** The lock records the pid that wrote it, and a
+/// helper that finds another *running* helper's lock leaves it alone — in both
+/// directions: it neither restores it nor mutes over it. Before that, any
+/// second helper (a test run, a dev build) unmuted the live app mid-dictation.
+/// Policy in `OutputMuteRestore.ownerOfLock`.
+///
 /// **Restore the device we muted.** The default output changing mid-recording
 /// must not drop the lock and walk away — that left the original device muted.
 /// Policy lives in `HelperCore.OutputMuteRestore`; this file only talks to
@@ -40,11 +46,25 @@ final class SystemOutputMute: OutputMuting, @unchecked Sendable {
     }
 
     func mute() {
-        guard snapshot == nil, loadLock() == nil else {
-            // Already muted by us, or a previous process left a lock — do not
-            // stack a second snapshot over the first. Unmute first (helper
-            // launch already tries) so a retryLater lock can still clear.
-            return
+        // Already muted by us — do not stack a second snapshot over the first.
+        guard snapshot == nil else { return }
+        if let stored = loadLock() {
+            switch ownerOfLock(stored) {
+            case let .liveProcess(pid):
+                // That helper owns the restore. Its output is already muted,
+                // and one lock file cannot hold two snapshots.
+                log(
+                    .info,
+                    "mute_output: another running helper (pid \(pid)) has output muted; "
+                        + "leaving it to that process"
+                )
+                return
+            case .abandoned:
+                // Restore it first, so the snapshot taken below records the
+                // user's real level rather than a dead process's mute. If the
+                // lock cannot clear (device gone), do not stack over it.
+                guard restore(stored) else { return }
+            }
         }
         guard let device = defaultOutputDevice() else {
             log(.warn, "mute_output: no default output device")
@@ -62,7 +82,8 @@ final class SystemOutputMute: OutputMuting, @unchecked Sendable {
             }
             if setMute(device, true) {
                 snapshot = OutputMuteSnapshot(
-                    deviceUID: uid, method: .mute, previousMute: false, previousVolume: nil)
+                    deviceUID: uid, method: .mute, previousMute: false, previousVolume: nil,
+                    ownerPid: getpid())
                 persist()
                 log(.info, "mute_output: hardware mute on \(uid)")
                 return
@@ -71,7 +92,8 @@ final class SystemOutputMute: OutputMuting, @unchecked Sendable {
         if let volume = getVolume(device) {
             if setVolume(device, 0) {
                 snapshot = OutputMuteSnapshot(
-                    deviceUID: uid, method: .volume, previousMute: nil, previousVolume: volume)
+                    deviceUID: uid, method: .volume, previousMute: nil, previousVolume: volume,
+                    ownerPid: getpid())
                 persist()
                 log(.info, "mute_output: volume to 0 on \(uid) (no hardware mute)")
                 return
@@ -81,9 +103,26 @@ final class SystemOutputMute: OutputMuting, @unchecked Sendable {
     }
 
     func unmute() {
-        let stored = snapshot ?? loadLock()
-        guard let stored else { return }
+        if let snapshot {
+            restore(snapshot)
+            return
+        }
+        guard let stored = loadLock() else { return }
+        if case let .liveProcess(pid) = ownerOfLock(stored) {
+            log(
+                .info,
+                "unmute_output: output was muted by another running helper (pid \(pid)); "
+                    + "leaving it to that process"
+            )
+            return
+        }
+        restore(stored)
+    }
 
+    /// Apply `stored` if it is still ours to apply, and drop the lock when the
+    /// decision allows. Returns whether the lock is gone.
+    @discardableResult
+    private func restore(_ stored: OutputMuteSnapshot) -> Bool {
         let device = findDevice(uid: stored.deviceUID)
         let decision = OutputMuteRestore.decide(
             snapshot: stored,
@@ -115,10 +154,14 @@ final class SystemOutputMute: OutputMuting, @unchecked Sendable {
             log(.warn, "unmute_output: \(reason); keeping lock")
         }
 
-        if OutputMuteRestore.dropLock(after: decision, applySucceeded: applied) {
-            snapshot = nil
-            clearLock()
-        }
+        guard OutputMuteRestore.dropLock(after: decision, applySucceeded: applied) else { return false }
+        snapshot = nil
+        clearLock()
+        return true
+    }
+
+    private func ownerOfLock(_ stored: OutputMuteSnapshot) -> OutputMuteLockOwner {
+        OutputMuteRestore.ownerOfLock(stored, currentPid: getpid(), isAlive: isRunningHelper)
     }
 
     private func apply(_ snapshot: OutputMuteSnapshot, to device: AudioDeviceID) -> Bool {
@@ -153,6 +196,40 @@ final class SystemOutputMute: OutputMuting, @unchecked Sendable {
     private func clearLock() {
         try? FileManager.default.removeItem(at: lockURL)
     }
+}
+
+/// `GROK_DICTATE_HELPER_DRY_RUN`: answers both commands without touching
+/// CoreAudio or the lock file. The TypeScript conformance test runs under it,
+/// so a test run can never unmute — or mute — the machine it runs on.
+final class DryRunOutputMute: OutputMuting, @unchecked Sendable {
+    private let log: (LogLevel, String) -> Void
+
+    init(log: @escaping (LogLevel, String) -> Void) {
+        self.log = log
+    }
+
+    func mute() { log(.info, "mute_output: dry run — output left alone") }
+    func unmute() { log(.info, "unmute_output: dry run — output left alone") }
+}
+
+// MARK: - Lock owner
+
+/// Is `pid` a running helper? `kill(pid, 0)` answers "is there a process":
+/// `ESRCH` is the only answer that means no (`EPERM` is a process we may not
+/// signal, which still exists). The name check narrows a pid reused by an
+/// unrelated process after a helper died; when the name cannot be read the
+/// answer stays "alive", because unmuting someone else's recording is the worse
+/// mistake.
+private func isRunningHelper(_ pid: Int32) -> Bool {
+    if kill(pid, 0) != 0, errno == ESRCH { return false }
+    guard let name = processName(pid), let own = processName(getpid()) else { return true }
+    return name == own
+}
+
+private func processName(_ pid: Int32) -> String? {
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    guard proc_name(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+    return String(cString: buffer)
 }
 
 // MARK: - CoreAudio

@@ -62,7 +62,7 @@ let usage = """
 
                             Exits 0 only if the AX tier would run *and* be
                             believed; 1 if the ladder would fall through to
-                            Unicode injection, whether because the attribute is
+                            the next tier, whether because the attribute is
                             not settable or because the write was discarded.
 
     --probe-paste OPTIONS
@@ -97,7 +97,8 @@ let usage = """
                                       disappears in Arc.
       GROK_DICTATE_SECURE_INPUT_POLL_MS  (default 1000)
       GROK_DICTATE_TAP_WATCHDOG_MS       (default 5000)
-      GROK_DICTATE_HELPER_DRY_RUN     1 = never insert anything
+      GROK_DICTATE_HELPER_DRY_RUN     1 = never insert anything, never mute or
+                                      unmute the output
       GROK_DICTATE_HELPER_PROMPT      1 = show the Accessibility prompt
       GROK_DICTATE_HELPER_NO_TAP      1 = do not install the event tap
     """
