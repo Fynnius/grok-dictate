@@ -55,6 +55,12 @@ final class CaptureEngine {
     /// open. Apple treats the value as a hint.
     private static let tapBufferFrames: AVAudioFrameCount = 512
 
+    /// Longest `stop` waits for the tap to deliver audio up to the moment of
+    /// the stop. About 75 ms (median) used to be lost there: the buffer still
+    /// in the IO cycle. Main waits up to 250 ms for `drained`, so this has to
+    /// stay well inside that.
+    private static let postRollCap: DispatchTimeInterval = .milliseconds(120)
+
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
@@ -82,6 +88,10 @@ final class CaptureEngine {
     /// The pin state last written to stderr, so the line appears when it
     /// changes and not on every rebuild.
     private var loggedPinned = false
+    /// Set while `stop` waits for the post-roll; the tap signals once a
+    /// buffer reaches `hostTime`.
+    private var postRoll: (hostTime: UInt64, done: DispatchSemaphore)?
+    private var startSilence = StartSilenceMeter(windowSamples: 16_000)
     /// A live take whose microphone could not be brought back after a device
     /// change. Main thread. Gets the session's partial chunk; the session is
     /// already released.
@@ -143,6 +153,7 @@ final class CaptureEngine {
         lock.lock()
         self.onChunks = onChunks
         chunker = PcmChunker(chunkBytes: chunkBytes)
+        startSilence = StartSilenceMeter(windowSamples: Int(sampleRate))
         lock.unlock()
 
         let reused: Bool
@@ -204,8 +215,28 @@ final class CaptureEngine {
         ioRunning = true
     }
 
-    func stop(dropTail: Bool) -> PcmChunk? {
-        releaseSession(dropTail: dropTail)
+    /// - Parameter postRoll: keep the tap delivering until a buffer reaches
+    ///   the moment of this call (at most `postRollCap`), so the audio still
+    ///   in the IO cycle — the end of the last word — is not thrown away.
+    ///   Blocks the calling thread for that long; the tap runs on its own.
+    func stop(dropTail: Bool, postRoll: Bool = false) -> PcmChunk? {
+        var postRollMs: Int?
+        if postRoll, !dropTail, ioRunning {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let done = DispatchSemaphore(value: 0)
+            lock.lock()
+            let live = onChunks != nil
+            if live { self.postRoll = (mach_absolute_time(), done) }
+            lock.unlock()
+            if live {
+                _ = done.wait(timeout: .now() + Self.postRollCap)
+                lock.lock()
+                self.postRoll = nil
+                lock.unlock()
+                postRollMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+            }
+        }
+        return releaseSession(dropTail: dropTail, postRollMs: postRollMs)
     }
 
     /// Full release. Process exit only — this is the one `engine.stop()` that
@@ -234,12 +265,15 @@ final class CaptureEngine {
     ///
     /// Removes the tap so session N cannot leak into N+1, `pause()`s so the
     /// orange indicator goes off and `prepare()` survives, resets the
-    /// converter so codec state does not carry across holds.
+    /// converter so codec state does not carry across holds. Logs one line
+    /// per take: the start-of-take digital silence and the post-roll, as
+    /// numbers only.
     @discardableResult
-    private func releaseSession(dropTail: Bool) -> PcmChunk? {
+    private func releaseSession(dropTail: Bool, postRollMs: Int? = nil) -> PcmChunk? {
         lock.lock()
         let engine = self.engine
         let hadTap = self.tapInstalled
+        let hadSession = self.onChunks != nil
         self.onChunks = nil
         converter?.reset()
         let tail: PcmChunk?
@@ -249,7 +283,13 @@ final class CaptureEngine {
         } else {
             tail = chunker.flush()
         }
+        let silence = startSilence.summary(sampleRate: outputFormat?.sampleRate ?? 16_000)
         lock.unlock()
+
+        if hadSession {
+            let roll = postRollMs.map { "\($0) ms" } ?? "none"
+            logStderr("take ended: digital silence in the first second \(silence); post-roll \(roll)")
+        }
 
         if let engine {
             if hadTap {
@@ -419,8 +459,8 @@ final class CaptureEngine {
         let format = input.inputFormat(forBus: 0)
         try objcAudio("installTap") {
             input.installTap(onBus: 0, bufferSize: Self.tapBufferFrames, format: format) {
-                [weak self] buffer, _ in
-                self?.handleTap(buffer)
+                [weak self] buffer, when in
+                self?.handleTap(buffer, at: when)
             }
         }
         tapInstalled = true
@@ -574,7 +614,7 @@ final class CaptureEngine {
         return "\(Int(format.sampleRate)) Hz \(format.channelCount) ch"
     }
 
-    private func handleTap(_ buffer: AVAudioPCMBuffer) {
+    private func handleTap(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
         // Convert, chunk and deliver while holding the lock. `releaseSession`
         // takes the same lock, so a drain cannot be emitted until this tap
         // has written its chunks. The buffer is only valid inside the tap
@@ -582,10 +622,21 @@ final class CaptureEngine {
         lock.lock()
         defer { lock.unlock() }
         guard onChunks != nil, let converter else { return }
-        guard let converted = convert(buffer, with: converter) else { return }
-        let chunks = chunker.push(converted)
-        if !chunks.isEmpty {
-            onChunks?(chunks)
+        if let converted = convert(buffer, with: converter) {
+            startSilence.push(converted)
+            let chunks = chunker.push(converted)
+            if !chunks.isEmpty {
+                onChunks?(chunks)
+            }
+        }
+        // `when` is the buffer's first sample. Host time is
+        // `mach_absolute_time`, the clock `stop` stamped.
+        if let postRoll, when.isHostTimeValid, buffer.format.sampleRate > 0 {
+            let duration = Double(buffer.frameLength) / buffer.format.sampleRate
+            if when.hostTime + AVAudioTime.hostTime(forSeconds: duration) >= postRoll.hostTime {
+                self.postRoll = nil
+                postRoll.done.signal()
+            }
         }
     }
 

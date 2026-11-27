@@ -91,9 +91,9 @@ final class CaptureApp {
                 preferBuiltInMic: preferBuiltInMic
             )
         case let .stop(sessionId):
-            handleStop(sessionId: sessionId, dropTail: false)
+            handleStop(sessionId: sessionId, dropTail: false, postRoll: true)
         case let .cancel(sessionId):
-            handleStop(sessionId: sessionId, dropTail: true)
+            handleStop(sessionId: sessionId, dropTail: true, postRoll: false)
         }
     }
 
@@ -164,18 +164,20 @@ final class CaptureApp {
         }
     }
 
-    private func handleStop(sessionId: String, dropTail: Bool) {
+    private func handleStop(sessionId: String, dropTail: Bool, postRoll: Bool) {
         if self.sessionId != sessionId {
             // Late stop for a superseded session: ignore. The live session
             // owns the device.
             return
         }
-        finishStop(dropTail: dropTail)
+        finishStop(dropTail: dropTail, postRoll: postRoll)
     }
 
-    private func finishStop(dropTail: Bool) {
+    /// `postRoll` only for an explicit stop: a superseding press wants the
+    /// device now, and a cancel throws the audio away anyway.
+    private func finishStop(dropTail: Bool, postRoll: Bool = false) {
         let sessionId = self.sessionId
-        let tail = engine.stop(dropTail: dropTail)
+        let tail = engine.stop(dropTail: dropTail, postRoll: postRoll)
         self.sessionId = nil
         guard let sessionId else { return }
         if let tail {
