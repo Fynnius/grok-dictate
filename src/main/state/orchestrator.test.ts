@@ -642,6 +642,28 @@ describe('W0 timing channel', () => {
   });
 });
 
+describe('preview text left at transcript.done is counted (F5)', () => {
+  it('puts the count on the turn-done line, never the text', () => {
+    const lines: string[] = [];
+    const counts: unknown[] = [];
+    addLogSink((line, record) => {
+      if (record.msg !== 'turn done') return;
+      lines.push(line);
+      counts.push(record.fields?.['interim_chars_at_done']);
+    });
+    const { orchestrator, audio, stt } = harness({ config: { silenceGate: false } });
+    orchestrator.dispatch({ type: 'PTT_DOWN', ts: 1 });
+    stt.only.handlers.onFinal('The confirmed part.');
+    stt.only.handlers.onInterim('secret tail words');
+    orchestrator.dispatch({ type: 'PTT_UP', ts: 2 });
+    audio.drain();
+    stt.only.handlers.onDone(2);
+
+    expect(counts).toEqual([17]);
+    expect(lines.join('\n')).not.toContain('secret');
+  });
+});
+
 describe('STT model from config', () => {
   it('sends grok.com Fast when Dictation via is grok.com', () => {
     const { orchestrator, stt } = harness({

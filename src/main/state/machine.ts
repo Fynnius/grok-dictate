@@ -670,7 +670,12 @@ function finishInsert(
   // pill, the history row and ⌃⌘V should all carry the whole transcript rather
   // than the prefix that happened to be typed. An ad-hoc insert (⌃⌘V, a history
   // row) has no segments at all and falls back to the text it was handed.
-  const text = ctx.committed.length > 0 ? committedText(ctx) : (ctx.inserting ?? '');
+  //
+  // `salvage` rather than `committedText`: interim text that no final covered
+  // when the turn ended is kept for the same surfaces and labelled, though it
+  // was not typed — see `beginInsert`.
+  const { text, unconfirmedTail } =
+    ctx.committed.length > 0 ? salvage(ctx) : { text: ctx.inserting ?? '', unconfirmedTail: false };
   const effects: Effect[] = [];
 
   // History gets one row per *dictation*, not per insertion attempt. A
@@ -698,6 +703,7 @@ function finishInsert(
         // asserting something the app was never in a position to know
         // (2026-08-09 incident, BUG-1).
         verified: outcome.verified ?? null,
+        ...(unconfirmedTail ? { unconfirmedTail: true } : {}),
       }),
     );
   }
@@ -793,9 +799,21 @@ function adHocInsert(ctx: SessionContext, text: string, env: MachineEnv): Step {
  */
 function beginInsert(ctx: SessionContext, extraFinal: string | null, env: MachineEnv): Step {
   const committed = extraFinal === null ? ctx.committed : [...ctx.committed, extraFinal];
-  const next: SessionContext = { ...ctx, committed, interim: '' };
+  // **Interim text that no final covered is kept, not typed** (2026-11-27,
+  // docs/analysis-2026-11-27/02-audio-truncation.md F5). When the server's
+  // last `speech_final` is shorter than the preview — its VAD dropped the tail,
+  // or the re-transcription differs — those words used to be cleared here and
+  // appeared nowhere. They stay in `ctx.interim` until the insert completes,
+  // and `finishInsert` puts them in the pill, the history row and ⌃⌘V labelled
+  // `unconfirmedTail`, exactly as `salvage` does for a failed turn. §9.1 holds:
+  // the insert below carries `committed` and nothing else.
+  const next: SessionContext = {
+    ...ctx,
+    committed,
+    interim: extraFinal === null ? ctx.interim : '',
+  };
   const text = committedText(next);
-  return step('inserting', { ...next, inserting: text }, [
+  const effects: Effect[] = [
     {
       type: 'insert',
       sessionId: ctx.sessionId ?? '',
@@ -804,7 +822,19 @@ function beginInsert(ctx: SessionContext, extraFinal: string | null, env: Machin
       route: env.insertMethod?.() ?? 'auto',
     },
     { type: 'tray', state: 'inserting', secureInput: ctx.secureInput },
-  ]);
+  ];
+  const tailChars = next.interim.trim().length;
+  if (tailChars > 0) {
+    // A count, never the text.
+    effects.push({
+      type: 'log',
+      level: 'warn',
+      message:
+        'interim text no final covered at the end of the turn — kept in history and on ⌃⌘V, but not typed',
+      fields: { interim_chars_at_done: tailChars },
+    });
+  }
+  return step('inserting', { ...next, inserting: text }, effects);
 }
 
 /**

@@ -240,6 +240,62 @@ describe('interim text never reaches insertion', () => {
     }
     expect(snapshot.ctx.inserting).toBe('and it should do any code changes yet');
   });
+
+  describe('interim text no final covered is kept, not typed (F5)', () => {
+    // The server's last speech_final can fall short of the preview — its VAD
+    // dropped the tail, or the re-transcription differs. Those words used to
+    // vanish on a successful turn.
+    const UNCOVERED: readonly SessionEvent[] = [
+      { type: 'PTT_DOWN', ts: 1 },
+      { type: 'TRANSCRIPT_FINAL', sessionId: 's1', text: 'The first sentence.' },
+      { type: 'TRANSCRIPT_INTERIM', sessionId: 's1', text: 'and the tail' },
+      { type: 'PTT_UP', ts: 2 },
+      { type: 'TURN_ENDED', sessionId: 's1', durationSec: 4 },
+      { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+    ];
+
+    it('types only the committed text (§9.1)', () => {
+      const { all } = run(UNCOVERED);
+      expect(inserts(all).map((e) => e.text)).toEqual(['The first sentence.']);
+    });
+
+    it('keeps the tail, labelled, in history and on ⌃⌘V', () => {
+      const { all, snapshot } = run(UNCOVERED);
+      expect(histories(all)).toHaveLength(1);
+      expect(histories(all)[0]?.entry).toMatchObject({
+        // Joined through `stitchSegments`, like any other seam.
+        text: 'The first sentence. And the tail',
+        inserted: true,
+        unconfirmedTail: true,
+      });
+      expect(snapshot.ctx.lastTranscript).toBe('The first sentence. And the tail');
+    });
+
+    it('logs how many characters were left uncovered, never the text', () => {
+      const { all } = run(UNCOVERED.slice(0, 5));
+      const logs = all.filter((e) => e.type === 'log' && e.level === 'warn');
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatchObject({ fields: { interim_chars_at_done: 12 } });
+      expect(JSON.stringify(logs)).not.toContain('tail');
+    });
+
+    it('drops the label when a late final covers the tail', () => {
+      const { all } = run([
+        ...UNCOVERED.slice(0, 5),
+        { type: 'TRANSCRIPT_FINAL', sessionId: 's1', text: 'And the tail.' },
+        { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+      ]);
+      const entry = histories(all)[0]?.entry;
+      expect(entry?.text).toBe('The first sentence. And the tail.');
+      expect(entry?.unconfirmedTail).toBeUndefined();
+    });
+
+    it('leaves a fully confirmed turn exactly as it was', () => {
+      const { all } = run(HAPPY);
+      expect(histories(all)[0]?.entry.unconfirmedTail).toBeUndefined();
+      expect(all.some((e) => e.type === 'log' && e.level === 'warn')).toBe(false);
+    });
+  });
 });
 
 describe('the insert waits for transcript.done (2026-08-09 incident, BUG-4)', () => {
@@ -1190,6 +1246,7 @@ describe('every event is handled in every state without throwing', () => {
     { type: 'RECORDING_CAP_REACHED', sessionId: 's1' },
     { type: 'LEVEL', sessionId: 's1', level: 0.5 },
     { type: 'TICK', now: 1_005_000 },
+    { type: 'CAPTURE_DEVICE', sessionId: 's1', transport: 'built_in' },
   ];
 
   const REACHABLE: Record<string, readonly SessionEvent[]> = {

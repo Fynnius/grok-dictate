@@ -381,11 +381,18 @@ export class Orchestrator {
             },
             onDone: (durationSec) => {
               // Free telemetry the Grok CLI parses and discards (§7.7, §11.1.6).
+              const ctx = this.#snapshot.ctx;
               this.#log.info('turn done', {
                 sessionId,
                 durationSec,
                 sent: this.#wireLanguage,
                 detected: this.#detectedLanguage,
+                // Preview text no final covered when the server said done — a
+                // count on every turn, never the text, so how often the
+                // server's last final falls short can be measured
+                // (docs/analysis-2026-11-27/02-audio-truncation.md F5).
+                interim_chars_at_done:
+                  ctx.sessionId === sessionId ? ctx.interim.trim().length : null,
               });
               this.#mark('final_transcript', {
                 duration_ms: durationSec === null ? 0 : durationSec * 1000,

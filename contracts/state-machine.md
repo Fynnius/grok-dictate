@@ -109,20 +109,20 @@ Carried alongside the state; not part of it.
 
 ### From `processing`
 
-| Event                                   | →            | Effects                                                                    |
-| --------------------------------------- | ------------ | -------------------------------------------------------------------------- |
-| `TRANSCRIPT_FINAL`                      | `processing` | append to `committed`; **no insert, no HUD frame** — see §12               |
-| `TRANSCRIPT_INTERIM`                    | `processing` | `hud(processing)`                                                          |
-| `TURN_ENDED` with `committed` non-empty | `inserting`  | `insert(committed, targetBundleId)`                                        |
-| `TURN_ENDED` with `committed` empty     | `idle`       | `hud(error "no speech detected")`                                          |
-| `CANCEL`                                | `idle`       | `abort_stt`, `unmute_output`, `hud(hidden)`                                |
-| `SILENCE_GATED`                         | `idle`       | `abort_stt`, `hud(hidden)` — a short silent tap; not an error              |
-| `PTT_DOWN`                              | `processing` | `pendingStart = hold` — see §5                                             |
-| `PTT_UP`                                | `processing` | clears a `pendingStart` of `hold`; a queued `toggle` stays                 |
-| `TOGGLE` with `pendingStart = hold`     | `processing` | `pendingStart = toggle` — Fn+Space while busy, §5                          |
-| `TOGGLE` otherwise                      | —            | the Space after an Fn that stopped hands-free (§4), or the pill's ✓        |
-| `SECURE_INPUT(true)`                    | `blocked`    | the in-flight turn still lands in `blocked` and in history, never inserted |
-| `SESSION_ERROR`                         | `idle`       | see §10                                                                    |
+| Event                                   | →            | Effects                                                                       |
+| --------------------------------------- | ------------ | ----------------------------------------------------------------------------- |
+| `TRANSCRIPT_FINAL`                      | `processing` | append to `committed`; **no insert, no HUD frame** — see §12                  |
+| `TRANSCRIPT_INTERIM`                    | `processing` | `hud(processing)`                                                             |
+| `TURN_ENDED` with `committed` non-empty | `inserting`  | `insert(committed, targetBundleId)`; an uncovered interim tail is kept, §15.2 |
+| `TURN_ENDED` with `committed` empty     | `idle`       | `hud(error "no speech detected")`                                             |
+| `CANCEL`                                | `idle`       | `abort_stt`, `unmute_output`, `hud(hidden)`                                   |
+| `SILENCE_GATED`                         | `idle`       | `abort_stt`, `hud(hidden)` — a short silent tap; not an error                 |
+| `PTT_DOWN`                              | `processing` | `pendingStart = hold` — see §5                                                |
+| `PTT_UP`                                | `processing` | clears a `pendingStart` of `hold`; a queued `toggle` stays                    |
+| `TOGGLE` with `pendingStart = hold`     | `processing` | `pendingStart = toggle` — Fn+Space while busy, §5                             |
+| `TOGGLE` otherwise                      | —            | the Space after an Fn that stopped hands-free (§4), or the pill's ✓           |
+| `SECURE_INPUT(true)`                    | `blocked`    | the in-flight turn still lands in `blocked` and in history, never inserted    |
+| `SESSION_ERROR`                         | `idle`       | see §10                                                                       |
 
 ### From `inserting`
 
@@ -336,3 +336,13 @@ Two deliberate trades. The unconfirmed pill plays **no error cue**: verification
 A turn that ends with no words and a peak below the silent threshold says "The microphone sent no sound." Its hint used to tell the user to reconnect a Bluetooth headset every time. Since 0.6.0 records from the built-in microphone even when a headset is the default input, that sent people to the one device the app had deliberately not used.
 
 The orchestrator now forwards the transport from `onStarted` as `CAPTURE_DEVICE`, and the hint depends on it. A Bluetooth transport keeps the headset advice. Any other known transport drops it. An unknown transport (the Chromium fallback, or one CoreAudio could not name) keeps the hedge, because it could still be the headset. Only the transport crosses the boundary, never a device name or UID (`CaptureDeviceInfo`).
+
+### 15.2 Interim text no final covered is kept, not typed
+
+On a successful `TURN_ENDED`, interim text after the last `speech_final` used to be cleared by `beginInsert`. When the server's last final fell short of the preview (its VAD dropped the tail, or the re-transcription differs), those words appeared nowhere: not in the insert, the pill, history or ⌃⌘V (02-audio-truncation.md F5).
+
+The tail now stays in `interim` while the insert is in flight. `finishInsert` builds the pill, the history row and `lastTranscript` through the same `salvage` as §10, so the row carries the tail with `unconfirmedTail: true`. **The insert itself still carries `committed` alone (§9.1)**: the row's text is then longer than what was typed, and its label says which part the server never confirmed. A `speech_final` that lands during `inserting` clears the tail, because it covers it.
+
+The reducer logs a warn with `interim_chars_at_done` when a tail is kept, and the orchestrator puts the same count on every `turn done` line, so how often this happens can be measured. Both are counts; the text is never logged.
+
+A turn whose `committed` is empty still ends in the no-speech error, even with interim text. That case is not changed here.
