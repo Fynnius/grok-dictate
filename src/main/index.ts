@@ -559,6 +559,9 @@ function main(): void {
           return { type: 'grok-com-status', signedIn: await grokCom.hasSession() };
         case 'grok-com-sign-out':
           await grokCom.clearSession();
+          // Also deleted after each passkey import; this catches a profile an
+          // interrupted run left behind.
+          await chromePasskey.removeProfile();
           return { type: 'grok-com-status', signedIn: false };
         case 'grok-com-passkey-signin': {
           const result = await chromePasskey.start();
