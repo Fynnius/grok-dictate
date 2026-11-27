@@ -169,6 +169,17 @@ export class HudWindow implements HudPort {
     }
     if (!this.#notifiedHidden) {
       this.#notifiedHidden = true;
+      // The renderer has to be told as well, and only after the window is
+      // down so no empty frame can flash. Hiding the window alone left the
+      // last view mounted — after Esc, a short tap, a silence-gated take or a
+      // Secure Input cut-off that is `recording` or `processing`, whose
+      // waveform runs a 60 fps rAF loop that `backgroundThrottling: false`
+      // keeps alive in a hidden window: the idle CPU in
+      // docs/analysis-2026-11-27/01-idle-performance.md §2.1. Unmounting also
+      // clears that turn's last words from the hidden DOM.
+      const message = { type: 'hud', view: { kind: 'hidden' } } as const;
+      window?.webContents.send(MAIN_TO_RENDERER_CHANNEL, message);
+      this.#broadcast(message);
       this.onHidden?.();
     }
   }

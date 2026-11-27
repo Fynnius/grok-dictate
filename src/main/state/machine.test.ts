@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { CaptureDeviceTransport } from '@contracts/events.js';
 import type { InsertOutcome } from '@contracts/ports.js';
 import { appError } from '@shared/result.js';
 import {
@@ -239,6 +240,62 @@ describe('interim text never reaches insertion', () => {
     }
     expect(snapshot.ctx.inserting).toBe('and it should do any code changes yet');
   });
+
+  describe('interim text no final covered is kept, not typed (F5)', () => {
+    // The server's last speech_final can fall short of the preview — its VAD
+    // dropped the tail, or the re-transcription differs. Those words used to
+    // vanish on a successful turn.
+    const UNCOVERED: readonly SessionEvent[] = [
+      { type: 'PTT_DOWN', ts: 1 },
+      { type: 'TRANSCRIPT_FINAL', sessionId: 's1', text: 'The first sentence.' },
+      { type: 'TRANSCRIPT_INTERIM', sessionId: 's1', text: 'and the tail' },
+      { type: 'PTT_UP', ts: 2 },
+      { type: 'TURN_ENDED', sessionId: 's1', durationSec: 4 },
+      { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+    ];
+
+    it('types only the committed text (§9.1)', () => {
+      const { all } = run(UNCOVERED);
+      expect(inserts(all).map((e) => e.text)).toEqual(['The first sentence.']);
+    });
+
+    it('keeps the tail, labelled, in history and on ⌃⌘V', () => {
+      const { all, snapshot } = run(UNCOVERED);
+      expect(histories(all)).toHaveLength(1);
+      expect(histories(all)[0]?.entry).toMatchObject({
+        // Joined through `stitchSegments`, like any other seam.
+        text: 'The first sentence. And the tail',
+        inserted: true,
+        unconfirmedTail: true,
+      });
+      expect(snapshot.ctx.lastTranscript).toBe('The first sentence. And the tail');
+    });
+
+    it('logs how many characters were left uncovered, never the text', () => {
+      const { all } = run(UNCOVERED.slice(0, 5));
+      const logs = all.filter((e) => e.type === 'log' && e.level === 'warn');
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatchObject({ fields: { interim_chars_at_done: 12 } });
+      expect(JSON.stringify(logs)).not.toContain('tail');
+    });
+
+    it('drops the label when a late final covers the tail', () => {
+      const { all } = run([
+        ...UNCOVERED.slice(0, 5),
+        { type: 'TRANSCRIPT_FINAL', sessionId: 's1', text: 'And the tail.' },
+        { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+      ]);
+      const entry = histories(all)[0]?.entry;
+      expect(entry?.text).toBe('The first sentence. And the tail.');
+      expect(entry?.unconfirmedTail).toBeUndefined();
+    });
+
+    it('leaves a fully confirmed turn exactly as it was', () => {
+      const { all } = run(HAPPY);
+      expect(histories(all)[0]?.entry.unconfirmedTail).toBeUndefined();
+      expect(all.some((e) => e.type === 'log' && e.level === 'warn')).toBe(false);
+    });
+  });
 });
 
 describe('the insert waits for transcript.done (2026-08-09 incident, BUG-4)', () => {
@@ -451,12 +508,66 @@ describe('ptt_down while busy —  (contract §5)', () => {
       { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
     ]);
     expect(snapshot.state).toBe('idle');
-    expect(snapshot.ctx.pendingStart).toBe(false);
+    expect(snapshot.ctx.pendingStart).toBeNull();
   });
 
   it('never silently drops a press: it is either queued or explicitly cleared', () => {
     const { snapshot } = run([...TO_INSERTING, { type: 'PTT_DOWN', ts: 10 }]);
-    expect(snapshot.ctx.pendingStart).toBe(true);
+    expect(snapshot.ctx.pendingStart).toBe('hold');
+  });
+
+  describe('Fn+Space while busy starts hands-free (B5)', () => {
+    // Fn+Space is three frames: ptt_down, toggle, ptt_up (§4).
+    const FN_SPACE: readonly SessionEvent[] = [
+      { type: 'PTT_DOWN', ts: 10 },
+      { type: 'TOGGLE', ts: 11 },
+      { type: 'PTT_UP', ts: 12 },
+    ];
+
+    it('while inserting: the drain starts a hands-free session', () => {
+      const { snapshot } = run([
+        ...TO_INSERTING,
+        ...FN_SPACE,
+        { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+      ]);
+      expect(snapshot.state).toBe('recording');
+      expect(snapshot.ctx.sessionId).toBe('s2');
+      expect(snapshot.ctx.mode).toBe('toggle');
+    });
+
+    it('while processing: survives the release and starts hands-free after the insert', () => {
+      const { snapshot } = run([
+        { type: 'PTT_DOWN', ts: 1 },
+        { type: 'PTT_UP', ts: 2 },
+        ...FN_SPACE,
+        { type: 'TRANSCRIPT_FINAL', sessionId: 's1', text: 'erste Aufnahme' },
+        { type: 'TURN_ENDED', sessionId: 's1', durationSec: 2 },
+        { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+      ]);
+      expect(snapshot.state).toBe('recording');
+      expect(snapshot.ctx.mode).toBe('toggle');
+      // Hands-free: the Fn release that follows the start does not end it.
+      const released = reduce(snapshot, { type: 'PTT_UP', ts: 20 }, testEnv());
+      expect(released.snapshot.state).toBe('recording');
+    });
+
+    it('a toggle with nothing queued is still ignored', () => {
+      // The Space of the Fn+Space that just stopped hands-free, or the ✓.
+      const { snapshot } = run([...TO_INSERTING, { type: 'TOGGLE', ts: 10 }]);
+      expect(snapshot.ctx.pendingStart).toBeNull();
+    });
+
+    it('a bare Fn over a queued hands-free start cancels it on release', () => {
+      const { snapshot } = run([
+        ...TO_INSERTING,
+        ...FN_SPACE,
+        { type: 'PTT_DOWN', ts: 13 },
+        { type: 'PTT_UP', ts: 14 },
+        { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+      ]);
+      expect(snapshot.state).toBe('idle');
+      expect(snapshot.ctx.pendingStart).toBeNull();
+    });
   });
 });
 
@@ -602,7 +713,7 @@ describe('Secure Input (contract §8, )', () => {
       { type: 'SECURE_INPUT', enabled: false },
     ]);
     expect(snapshot.state).toBe('idle');
-    expect(snapshot.ctx.pendingStart).toBe(false);
+    expect(snapshot.ctx.pendingStart).toBeNull();
   });
 
   it('lets an insert already in flight complete, then lands in blocked', () => {
@@ -613,6 +724,105 @@ describe('Secure Input (contract §8, )', () => {
     ]);
     expect(snapshot.state).toBe('blocked');
     expect(histories(all)).toHaveLength(1);
+  });
+
+  /**
+   * B4: Secure Input clears *before* the cut-off turn ends. Going to `idle`
+   * dropped the session id, so the late `TURN_ENDED` was stale and the
+   * transcript vanished — no row, no ⌃⌘V.
+   */
+  describe('clearing before the cut-off turn ends (B4)', () => {
+    const CUT_OFF_AND_CLEARED: readonly SessionEvent[] = [
+      { type: 'PTT_DOWN', ts: 1 },
+      { type: 'TRANSCRIPT_FINAL', sessionId: 's1', text: 'Erster Teil.' },
+      { type: 'TRANSCRIPT_INTERIM', sessionId: 's1', text: 'und der Rest' },
+      { type: 'SECURE_INPUT', enabled: true },
+      { type: 'SECURE_INPUT', enabled: false },
+    ];
+
+    it('waits for the turn, with nothing on screen', () => {
+      const { snapshot, effects } = run(CUT_OFF_AND_CLEARED);
+      expect(snapshot.state).toBe('processing');
+      expect(snapshot.ctx.sessionId).toBe('s1');
+      expect(huds(effects)).toEqual([]);
+      expect(trays(effects).at(-1)).toMatchObject({ state: 'processing', secureInput: false });
+    });
+
+    it('keeps the late transcript in history and on ⌃⌘V, never typed', () => {
+      const { snapshot, all, effects } = run([
+        ...CUT_OFF_AND_CLEARED,
+        { type: 'TRANSCRIPT_INTERIM', sessionId: 's1', text: 'und der ganze Rest' },
+        { type: 'TURN_ENDED', sessionId: 's1', durationSec: 3 },
+      ]);
+      expect(snapshot.state).toBe('idle');
+      expect(inserts(all)).toHaveLength(0);
+      expect(histories(all)).toHaveLength(1);
+      expect(histories(all)[0]?.entry).toMatchObject({
+        text: 'Erster Teil. Und der ganze Rest',
+        inserted: false,
+        tier: 'none',
+        unconfirmedTail: true,
+        durationSec: 3,
+      });
+      expect(snapshot.ctx.lastTranscript).toBe('Erster Teil. Und der ganze Rest');
+      // The cut-off took the pill down, and nothing came back after it.
+      expect(huds(all).at(-1)?.view.kind).toBe('hidden');
+      expect(trays(effects).at(-1)).toMatchObject({ state: 'idle', secureInput: false });
+    });
+
+    it('keeps what there is when the turn fails instead', () => {
+      const { snapshot, all, effects } = run([
+        ...CUT_OFF_AND_CLEARED,
+        {
+          type: 'SESSION_ERROR',
+          sessionId: 's1',
+          error: appError('stt_connect', 'The link dropped.', null),
+        },
+      ]);
+      expect(snapshot.state).toBe('idle');
+      expect(inserts(all)).toHaveLength(0);
+      expect(histories(all)[0]?.entry).toMatchObject({
+        inserted: false,
+        transcribeError: 'The link dropped.',
+      });
+      expect(snapshot.ctx.lastTranscript).toBe('Erster Teil. Und der Rest');
+      expect(huds(effects)).toEqual([]);
+    });
+
+    it('queues a press made while it finishes, and starts it afterwards in its mode', () => {
+      const { snapshot } = run([
+        ...CUT_OFF_AND_CLEARED,
+        { type: 'PTT_DOWN', ts: 10 },
+        { type: 'TOGGLE', ts: 11 },
+        { type: 'PTT_UP', ts: 12 },
+        { type: 'TURN_ENDED', sessionId: 's1', durationSec: 3 },
+      ]);
+      expect(snapshot.state).toBe('recording');
+      expect(snapshot.ctx.sessionId).toBe('s2');
+      expect(snapshot.ctx.mode).toBe('toggle');
+      expect(snapshot.ctx.cutOffBySecureInput).toBe(false);
+    });
+
+    it('does not wait for a take the silence gate already dropped', () => {
+      const { snapshot } = run([
+        { type: 'PTT_DOWN', ts: 1 },
+        { type: 'SECURE_INPUT', enabled: true },
+        { type: 'SILENCE_GATED', sessionId: 's1' },
+        { type: 'SECURE_INPUT', enabled: false },
+      ]);
+      expect(snapshot.state).toBe('idle');
+      expect(snapshot.ctx.sessionId).toBeNull();
+    });
+
+    it('does not cue the interruption twice if Secure Input returns meanwhile', () => {
+      const { snapshot, effects } = run([
+        ...CUT_OFF_AND_CLEARED,
+        { type: 'SECURE_INPUT', enabled: true },
+      ]);
+      expect(snapshot.state).toBe('blocked');
+      expect(kinds(effects)).not.toContain('cue');
+      expect(huds(effects)).toEqual([]);
+    });
   });
 
   /**
@@ -790,6 +1000,47 @@ describe('failure paths', () => {
     expect(view && 'hint' in view ? view.hint : null).toContain('Microphone permission');
   });
 
+  describe('the silent-microphone hint follows the device that recorded', () => {
+    const silentTurn = (transport: CaptureDeviceTransport | null): string | null => {
+      const { effects } = run([
+        { type: 'PTT_DOWN', ts: 1 },
+        { type: 'CAPTURE_DEVICE', sessionId: 's1', transport },
+        { type: 'PTT_UP', ts: 2 },
+        { type: 'TURN_ENDED', sessionId: 's1', durationSec: 0 },
+      ]);
+      const view = huds(effects)[0]?.view;
+      return view && 'hint' in view ? view.hint : null;
+    };
+
+    it('does not send a built-in microphone user to their headset', () => {
+      // 0.6.0 records from the built-in mic even with a headset as the default
+      // input; "reconnect it" pointed at the one device that was not used.
+      const hint = silentTurn('built_in');
+      expect(hint).not.toContain('Bluetooth');
+      expect(hint).toContain('Microphone permission');
+    });
+
+    it('names the headset when a Bluetooth device recorded', () => {
+      expect(silentTurn('bluetooth')).toContain('Bluetooth headset did not switch');
+      expect(silentTurn('bluetooth_le')).toContain('Bluetooth headset did not switch');
+    });
+
+    it('keeps the hedge when the device is unknown', () => {
+      expect(silentTurn(null)).toContain('a Bluetooth headset');
+      expect(silentTurn('unknown')).toContain('a Bluetooth headset');
+    });
+
+    it('starts every turn unknown, not with the last turn’s device', () => {
+      const { snapshot } = run([
+        { type: 'PTT_DOWN', ts: 1 },
+        { type: 'CAPTURE_DEVICE', sessionId: 's1', transport: 'built_in' },
+        { type: 'CANCEL' },
+        { type: 'PTT_DOWN', ts: 3 },
+      ]);
+      expect(snapshot.ctx.inputTransport).toBeNull();
+    });
+  });
+
   it('blames the silence when the microphone was working (§19.4)', () => {
     // The distinction the user asked for by name: with levels on the record,
     // "the microphone is dead" and "I did not say anything" are different
@@ -948,7 +1199,7 @@ describe('contract §9 invariants', () => {
         event.type === 'PTT_DOWN' &&
         (before.state === 'inserting' || before.state === 'processing')
       ) {
-        expect(stepped.snapshot.ctx.pendingStart).toBe(true);
+        expect(stepped.snapshot.ctx.pendingStart).toBe('hold');
       }
       snapshot = stepped.snapshot;
     }
@@ -1094,6 +1345,7 @@ describe('every event is handled in every state without throwing', () => {
     { type: 'RECORDING_CAP_REACHED', sessionId: 's1' },
     { type: 'LEVEL', sessionId: 's1', level: 0.5 },
     { type: 'TICK', now: 1_005_000 },
+    { type: 'CAPTURE_DEVICE', sessionId: 's1', transport: 'built_in' },
   ];
 
   const REACHABLE: Record<string, readonly SessionEvent[]> = {
@@ -1602,7 +1854,7 @@ describe('hands-free ends on a bare Fn as well as on Fn+Space', () => {
       { type: 'PTT_UP', ts: 5 },
     ]);
     expect(snapshot.state).toBe('processing');
-    expect(snapshot.ctx.pendingStart).toBe(false);
+    expect(snapshot.ctx.pendingStart).toBeNull();
   });
 
   it('still stops on Fn+Space', () => {

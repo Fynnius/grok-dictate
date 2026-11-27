@@ -16,6 +16,7 @@ import {
   type SecureInputHolder,
 } from '@contracts/helper-protocol.js';
 import type {
+  CaptureDeviceTransport,
   HistoryEntry,
   HudView,
   NotInsertedReason,
@@ -57,6 +58,13 @@ export type SessionEvent =
   | { type: 'INSERT_TIMEOUT'; sessionId: string }
   | { type: 'RECORDING_CAP_REACHED'; sessionId: string }
   | { type: 'LEVEL'; sessionId: string; level: number }
+  /**
+   * The capture device actually opened for this turn, as `onStarted` reported
+   * it; `null` when the adapter could not say (the Chromium fallback). Only the
+   * transport — no name, no UID (`CaptureDeviceInfo`). Added 2026-11-27 so
+   * `noSpeechCopy` blames a Bluetooth headset only when one was recording.
+   */
+  | { type: 'CAPTURE_DEVICE'; sessionId: string; transport: CaptureDeviceTransport | null }
   | { type: 'TICK'; now: number }
   /**
    * The orchestrator dropped a short silent tap after drain, without waiting
@@ -154,8 +162,16 @@ export interface SessionContext {
    * with no words — see `noSpeechCopy`.
    */
   readonly peakLevel: number;
+  /** The `CAPTURE_DEVICE` transport of this turn, for `noSpeechCopy`. */
+  readonly inputTransport: CaptureDeviceTransport | null;
   readonly lastTranscript: string | null;
-  readonly pendingStart: boolean;
+  /**
+   * A press that arrived while busy (§5), and the mode it asks for. `'hold'`
+   * from a `ptt_down`; a `toggle` while it is queued upgrades it to `'toggle'`,
+   * so Fn+Space pressed during processing or inserting still starts hands-free
+   * (docs/analysis-2026-11-27/04-bugs.md B5). `null` when nothing is queued.
+   */
+  readonly pendingStart: SessionMode | null;
   readonly secureInput: boolean;
   /**
    * Who macOS reports is holding Secure Input, while `secureInput` is true.
@@ -191,6 +207,12 @@ export interface SessionContext {
   readonly liveHudText: boolean;
   readonly silenceGate: boolean;
   readonly muteWhileRecording: boolean;
+  /**
+   * This turn was cut off by Secure Input, which has since cleared while the
+   * turn was still finishing. It waits in `processing` and ends into History
+   * and ⌃⌘V — never typed, nothing on screen. See `finishCutOffTurn`.
+   */
+  readonly cutOffBySecureInput: boolean;
 }
 
 export interface Snapshot {
@@ -234,8 +256,9 @@ export const INITIAL_CONTEXT: SessionContext = {
   interim: '',
   level: 0,
   peakLevel: 0,
+  inputTransport: null,
   lastTranscript: null,
-  pendingStart: false,
+  pendingStart: null,
   secureInput: false,
   secureInputHolder: null,
   startedAt: null,
@@ -247,6 +270,7 @@ export const INITIAL_CONTEXT: SessionContext = {
   liveHudText: false,
   silenceGate: true,
   muteWhileRecording: true,
+  cutOffBySecureInput: false,
 };
 
 export const INITIAL_SNAPSHOT: Snapshot = { state: 'idle', ctx: INITIAL_CONTEXT };
@@ -324,7 +348,7 @@ function cancelToIdle(ctx: SessionContext): Step {
       sessionId: null,
       committed: [],
       interim: '',
-      pendingStart: false,
+      pendingStart: null,
       level: 0,
       lastTranscript: text.length > 0 ? text : ctx.lastTranscript,
     },
@@ -467,7 +491,8 @@ function startSession(ctx: SessionContext, mode: SessionMode, env: MachineEnv): 
     // Per turn, not per app: last turn's loud microphone says nothing about
     // whether this one's is muted.
     peakLevel: 0,
-    pendingStart: false,
+    inputTransport: null,
+    pendingStart: null,
     startedAt,
     elapsedMs: 0,
     durationSec: null,
@@ -476,6 +501,7 @@ function startSession(ctx: SessionContext, mode: SessionMode, env: MachineEnv): 
     liveHudText: env.liveHudText?.() ?? false,
     silenceGate: env.silenceGate?.() ?? true,
     muteWhileRecording: env.muteWhileRecording?.() ?? true,
+    cutOffBySecureInput: false,
     // The frame below counts: the first `LEVEL` of a turn arrives ~100 ms later
     // and has nothing to add to it.
     hudFrameAt: startedAt,
@@ -521,7 +547,8 @@ function enterBlocked(snapshot: Snapshot, holder: SecureInputHolder | null): Ste
   }
   // A turn in flight is being taken away mid-sentence: take its pill down and
   // say so by ear. The menu bar explains why.
-  const interrupted = state === 'recording' || state === 'processing';
+  // A cut-off turn still finishing was taken away once already.
+  const interrupted = state === 'recording' || (state === 'processing' && !ctx.cutOffBySecureInput);
   if (interrupted) {
     effects.push({ type: 'hud', view: { kind: 'hidden' } });
     effects.push({ type: 'cue', cue: 'error' });
@@ -541,7 +568,7 @@ function enterBlocked(snapshot: Snapshot, holder: SecureInputHolder | null): Ste
     {
       ...ctx,
       secureInput: true,
-      pendingStart: false,
+      pendingStart: null,
       secureInputHolder: holder,
     },
     effects,
@@ -652,7 +679,12 @@ function finishInsert(
   // pill, the history row and ⌃⌘V should all carry the whole transcript rather
   // than the prefix that happened to be typed. An ad-hoc insert (⌃⌘V, a history
   // row) has no segments at all and falls back to the text it was handed.
-  const text = ctx.committed.length > 0 ? committedText(ctx) : (ctx.inserting ?? '');
+  //
+  // `salvage` rather than `committedText`: interim text that no final covered
+  // when the turn ended is kept for the same surfaces and labelled, though it
+  // was not typed — see `beginInsert`.
+  const { text, unconfirmedTail } =
+    ctx.committed.length > 0 ? salvage(ctx) : { text: ctx.inserting ?? '', unconfirmedTail: false };
   const effects: Effect[] = [];
 
   // History gets one row per *dictation*, not per insertion attempt. A
@@ -680,6 +712,7 @@ function finishInsert(
         // asserting something the app was never in a position to know
         // (2026-08-09 incident, BUG-1).
         verified: outcome.verified ?? null,
+        ...(unconfirmedTail ? { unconfirmedTail: true } : {}),
       }),
     );
   }
@@ -697,13 +730,13 @@ function finishInsert(
   if (ctx.secureInput) {
     effects.push({ type: 'hud', view: insertView(outcome, text, reasonWhenFailed) });
     effects.push(trayBlockedEffect('blocked', ctx.secureInputHolder));
-    return step('blocked', { ...cleared, pendingStart: false }, effects);
+    return step('blocked', { ...cleared, pendingStart: null }, effects);
   }
 
-  if (cleared.pendingStart) {
+  if (cleared.pendingStart !== null) {
     // Draining straight into a new recording: the transient "inserted" HUD
     // would be replaced within a frame, so it is skipped deliberately.
-    const started = startSession({ ...cleared, pendingStart: false }, 'hold', env);
+    const started = startSession({ ...cleared, pendingStart: null }, cleared.pendingStart, env);
     return { snapshot: started.snapshot, effects: [...effects, ...started.effects] };
   }
 
@@ -775,9 +808,21 @@ function adHocInsert(ctx: SessionContext, text: string, env: MachineEnv): Step {
  */
 function beginInsert(ctx: SessionContext, extraFinal: string | null, env: MachineEnv): Step {
   const committed = extraFinal === null ? ctx.committed : [...ctx.committed, extraFinal];
-  const next: SessionContext = { ...ctx, committed, interim: '' };
+  // **Interim text that no final covered is kept, not typed** (2026-11-27,
+  // docs/analysis-2026-11-27/02-audio-truncation.md F5). When the server's
+  // last `speech_final` is shorter than the preview — its VAD dropped the tail,
+  // or the re-transcription differs — those words used to be cleared here and
+  // appeared nowhere. They stay in `ctx.interim` until the insert completes,
+  // and `finishInsert` puts them in the pill, the history row and ⌃⌘V labelled
+  // `unconfirmedTail`, exactly as `salvage` does for a failed turn. §9.1 holds:
+  // the insert below carries `committed` and nothing else.
+  const next: SessionContext = {
+    ...ctx,
+    committed,
+    interim: extraFinal === null ? ctx.interim : '',
+  };
   const text = committedText(next);
-  return step('inserting', { ...next, inserting: text }, [
+  const effects: Effect[] = [
     {
       type: 'insert',
       sessionId: ctx.sessionId ?? '',
@@ -786,7 +831,19 @@ function beginInsert(ctx: SessionContext, extraFinal: string | null, env: Machin
       route: env.insertMethod?.() ?? 'auto',
     },
     { type: 'tray', state: 'inserting', secureInput: ctx.secureInput },
-  ]);
+  ];
+  const tailChars = next.interim.trim().length;
+  if (tailChars > 0) {
+    // A count, never the text.
+    effects.push({
+      type: 'log',
+      level: 'warn',
+      message:
+        'interim text no final covered at the end of the turn — kept in history and on ⌃⌘V, but not typed',
+      fields: { interim_chars_at_done: tailChars },
+    });
+  }
+  return step('inserting', { ...next, inserting: text }, effects);
 }
 
 /**
@@ -851,7 +908,7 @@ function toIdleWithError(ctx: SessionContext, error: AppError): Step {
     // has never seen a microphone level. Here we have one, so the same turn
     // gets the same answer as `endTurn`'s (§19.4) rather than two different
     // explanations of one silence depending on which timer noticed it.
-    const { message, hint } = noSpeechCopy(ctx.peakLevel);
+    const { message, hint } = noSpeechCopy(ctx.peakLevel, ctx.inputTransport);
     effects.push({ type: 'hud', view: { kind: 'error', message, hint } });
   } else {
     effects.push({
@@ -870,7 +927,7 @@ function toIdleWithError(ctx: SessionContext, error: AppError): Step {
       committed: [],
       interim: '',
       inserting: null,
-      pendingStart: false,
+      pendingStart: null,
       lastTranscript: salvaged.length > 0 ? salvaged : ctx.lastTranscript,
     },
     effects,
@@ -901,31 +958,150 @@ const SILENT_PEAK = 0.002;
  * over the turn separates the two cases exactly. The user asked for that
  * distinction by name — "then you can just search for the issue if the
  * microphone is dead or if I just didn't speak" (§19.4).
+ *
+ * **The Bluetooth advice depends on the device that recorded** (2026-11-27,
+ * docs/analysis-2026-11-27/03-startup-usability.md §1). Since 0.6.0 records
+ * from the built-in microphone even when a headset is the default input, the
+ * old unconditional "reconnect it" sent the user to the one device the app had
+ * deliberately not used. A Bluetooth transport keeps the headset advice; any
+ * other known transport drops it; an unknown one keeps the hedge, because then
+ * it could still be the headset.
  */
-export function noSpeechCopy(peakLevel: number): { message: string; hint: string } {
-  return peakLevel < SILENT_PEAK
-    ? {
-        message: 'The microphone sent no sound.',
-        hint: 'It is muted, a Bluetooth headset did not switch to its microphone (reconnect it), or Grok Dictate has no Microphone permission in System Settings → Privacy & Security.',
-      }
-    : {
-        message: 'No speech was detected.',
-        hint: 'The microphone was picking up sound, but nothing recognisable was said.',
-      };
+export function noSpeechCopy(
+  peakLevel: number,
+  transport: CaptureDeviceTransport | null = null,
+): { message: string; hint: string } {
+  if (peakLevel >= SILENT_PEAK) {
+    return {
+      message: 'No speech was detected.',
+      hint: 'The microphone was picking up sound, but nothing recognisable was said.',
+    };
+  }
+  const permission =
+    'Grok Dictate has no Microphone permission in System Settings → Privacy & Security.';
+  const message = 'The microphone sent no sound.';
+  if (transport === 'bluetooth' || transport === 'bluetooth_le') {
+    return {
+      message,
+      hint: `The Bluetooth headset did not switch to its microphone (reconnect it), it is muted, or ${permission}`,
+    };
+  }
+  if (transport === null || transport === 'unknown') {
+    return {
+      message,
+      hint: `It is muted, a Bluetooth headset did not switch to its microphone (reconnect it), or ${permission}`,
+    };
+  }
+  return { message, hint: `It is muted, or ${permission}` };
 }
 
 /** The turn ended with nothing said, or with text but no more finals coming. */
 function endTurn(ctx: SessionContext, durationSec: number | null, env: MachineEnv): Step {
   const withDuration: SessionContext = { ...ctx, durationSec };
   if (committedText(withDuration).length === 0) {
-    const { message, hint } = noSpeechCopy(withDuration.peakLevel);
-    return step('idle', { ...withDuration, sessionId: null, interim: '', pendingStart: false }, [
+    const { message, hint } = noSpeechCopy(withDuration.peakLevel, withDuration.inputTransport);
+    return step('idle', { ...withDuration, sessionId: null, interim: '', pendingStart: null }, [
       { type: 'hud', view: { kind: 'error', message, hint } },
       { type: 'tray', state: 'idle', secureInput: withDuration.secureInput },
       { type: 'cue', cue: 'error' },
     ]);
   }
   return beginInsert(withDuration, null, env);
+}
+
+/**
+ * End a turn that Secure Input cut off, after Secure Input has cleared
+ * (2026-11-27, docs/analysis-2026-11-27/04-bugs.md B4).
+ *
+ * The same outcome as the turn ending while still `blocked` (§8): the words go
+ * to History and ⌃⌘V, the interim tail labelled (§10), nothing is typed and
+ * nothing goes on screen. The user did not ask for this text to land wherever
+ * focus is now; they were typing a password when it was cut off. A failure
+ * keeps what there is the same way `blocked` does. A press queued while the
+ * turn finished then starts, as after any insert (§5).
+ */
+function finishCutOffTurn(
+  ctx: SessionContext,
+  durationSec: number | null,
+  error: AppError | null,
+  env: MachineEnv,
+): Step {
+  const withDuration: SessionContext = { ...ctx, durationSec };
+  const { text, unconfirmedTail } = salvage(withDuration);
+  const effects: Effect[] = [];
+  if (error !== null) {
+    effects.push({
+      type: 'log',
+      level: 'warn',
+      message: `error while finishing a turn Secure Input cut off: ${error.message}`,
+    });
+  }
+  if (text.length > 0 || error !== null) {
+    effects.push(
+      ...appendHistory(withDuration, {
+        text,
+        durationSec,
+        frontmostBundleId: ctx.targetBundleId,
+        frontmostName: ctx.targetName,
+        tier: 'none',
+        inserted: false,
+        unconfirmedTail,
+        ...(error === null ? {} : { transcribeError: error.message }),
+      }),
+    );
+  }
+  const cleared: SessionContext = {
+    ...withDuration,
+    sessionId: null,
+    committed: [],
+    interim: '',
+    pendingStart: null,
+    cutOffBySecureInput: false,
+    lastTranscript: text.length > 0 ? text : ctx.lastTranscript,
+  };
+  if (ctx.pendingStart !== null) {
+    const started = startSession(cleared, ctx.pendingStart, env);
+    return { snapshot: started.snapshot, effects: [...effects, ...started.effects] };
+  }
+  effects.push({ type: 'tray', state: 'idle', secureInput: false });
+  return step('idle', cleared, effects);
+}
+
+/**
+ * A key event while `processing` or `inserting` — the queue of §5.
+ *
+ * Fn+Space is three frames (§4). Its `ptt_down` queues a hold, its `toggle`
+ * upgrades that queued hold to hands-free, and its `ptt_up` clears only a
+ * hold: a hands-free start does not need the key held. The queue used to be a
+ * boolean, the `toggle` was ignored and the `ptt_up` cleared it, so Fn+Space
+ * pressed in the second after a dictation stopped recorded nothing at all
+ * (docs/analysis-2026-11-27/04-bugs.md B5).
+ *
+ * A `toggle` with no hold queued is still ignored: it is the Space of the
+ * Fn+Space that just *stopped* hands-free (§4), or the pill's ✓. A bare
+ * `ptt_down` over a queued hands-free start turns it back into a hold that its
+ * release then clears — Fn ends hands-free (§4), even one that has not begun.
+ */
+function queuePress(
+  snapshot: Snapshot,
+  event: Extract<PostSecureEvent, { type: 'PTT_DOWN' | 'PTT_UP' | 'TOGGLE' }>,
+): Step {
+  const { state, ctx } = snapshot;
+  switch (event.type) {
+    case 'PTT_DOWN':
+      return step(state, { ...ctx, pendingStart: 'hold' }, [
+        { type: 'log', level: 'debug', message: `ptt_down queued while ${state}` },
+      ]);
+    case 'PTT_UP':
+      return step(state, ctx.pendingStart === 'hold' ? { ...ctx, pendingStart: null } : ctx, []);
+    case 'TOGGLE':
+      if (ctx.pendingStart !== 'hold') {
+        return ignored(snapshot, `not meaningful while ${state}`, event);
+      }
+      return step(state, { ...ctx, pendingStart: 'toggle' }, [
+        { type: 'log', level: 'debug', message: `queued press converted to hands-free (${state})` },
+      ]);
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -955,6 +1131,30 @@ export function reduce(snapshot: Snapshot, event: SessionEvent, env: MachineEnv)
       }
       return enterBlocked(snapshot, holder);
     }
+    if (state === 'blocked' && ctx.sessionId !== null) {
+      // The turn Secure Input cut off has not ended yet. Going to `idle` here
+      // dropped its session id, so the `TURN_ENDED` that followed was stale
+      // and the transcript vanished — no row, no ⌃⌘V (04-bugs.md B4, §9.7).
+      // Wait for it instead; `finishCutOffTurn` keeps it without typing it.
+      return step(
+        'processing',
+        {
+          ...ctx,
+          secureInput: false,
+          pendingStart: null,
+          secureInputHolder: null,
+          cutOffBySecureInput: true,
+        },
+        [
+          { type: 'tray', state: 'processing', secureInput: false },
+          {
+            type: 'log',
+            level: 'info',
+            message: 'Secure Input cleared before the cut-off turn ended — waiting for it',
+          },
+        ],
+      );
+    }
     if (state === 'blocked') {
       // Nothing of ours is on screen to dismiss: Secure Input lives in the menu
       // bar only.
@@ -964,7 +1164,7 @@ export function reduce(snapshot: Snapshot, event: SessionEvent, env: MachineEnv)
         {
           ...ctx,
           secureInput: false,
-          pendingStart: false,
+          pendingStart: null,
           sessionId: null,
           secureInputHolder: null,
         },
@@ -1035,6 +1235,7 @@ function reduceIdle(snapshot: Snapshot, event: PostSecureEvent, env: MachineEnv)
     case 'INSERT_TIMEOUT':
     case 'RECORDING_CAP_REACHED':
     case 'SILENCE_GATED':
+    case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while idle', event);
   }
 }
@@ -1066,7 +1267,7 @@ function reduceRecording(snapshot: Snapshot, event: PostSecureEvent, env: Machin
       if (minHoldMs > 0 && ctx.startedAt !== null && env.now() - ctx.startedAt < minHoldMs) {
         return step(
           'idle',
-          { ...ctx, sessionId: null, committed: [], interim: '', pendingStart: false, level: 0 },
+          { ...ctx, sessionId: null, committed: [], interim: '', pendingStart: null, level: 0 },
           [
             { type: 'cancel_capture', sessionId },
             { type: 'abort_stt', sessionId },
@@ -1123,6 +1324,9 @@ function reduceRecording(snapshot: Snapshot, event: PostSecureEvent, env: Machin
         { ...ctx, targetBundleId: event.app.bundleId, targetName: event.app.name },
         [],
       );
+
+    case 'CAPTURE_DEVICE':
+      return step('recording', { ...ctx, inputTransport: event.transport }, []);
 
     case 'TRANSCRIPT_INTERIM': {
       const next = { ...ctx, interim: event.text };
@@ -1227,10 +1431,14 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
       );
 
     case 'TURN_ENDED':
-      return endTurn(ctx, event.durationSec, env);
+      return ctx.cutOffBySecureInput
+        ? finishCutOffTurn(ctx, event.durationSec, null, env)
+        : endTurn(ctx, event.durationSec, env);
 
     case 'TRANSCRIPT_INTERIM': {
       const next = { ...ctx, interim: event.text };
+      // A cut-off turn has nothing on screen and gets nothing now (§8).
+      if (ctx.cutOffBySecureInput) return step('processing', next, []);
       return step('processing', next, [{ type: 'hud', view: processingView() }]);
     }
 
@@ -1241,7 +1449,7 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
       // through the reducer directly.
       return step(
         'idle',
-        { ...ctx, sessionId: null, committed: [], interim: '', pendingStart: false, level: 0 },
+        { ...ctx, sessionId: null, committed: [], interim: '', pendingStart: null, level: 0 },
         [
           { type: 'abort_stt', sessionId },
           ...unmuteEffect(ctx),
@@ -1261,14 +1469,14 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
 
     // §5: queue the press rather than dropping it.
     case 'PTT_DOWN':
-      return step('processing', { ...ctx, pendingStart: true }, [
-        { type: 'log', level: 'debug', message: 'ptt_down queued while processing' },
-      ]);
     case 'PTT_UP':
-      return step('processing', { ...ctx, pendingStart: false }, []);
+    case 'TOGGLE':
+      return queuePress(snapshot, event);
 
     case 'SESSION_ERROR':
-      return toIdleWithError(ctx, event.error);
+      return ctx.cutOffBySecureInput
+        ? finishCutOffTurn(ctx, ctx.durationSec, event.error, env)
+        : toIdleWithError(ctx, event.error);
 
     case 'FRONTMOST':
       return step(
@@ -1277,7 +1485,6 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
         [],
       );
 
-    case 'TOGGLE':
     case 'RETRY_INSERT':
     case 'INSERT_TEXT':
     case 'INSERT_RESULT':
@@ -1285,6 +1492,7 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
     case 'RECORDING_CAP_REACHED':
     case 'LEVEL':
     case 'TICK':
+    case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while processing', event);
   }
 }
@@ -1305,11 +1513,9 @@ function reduceInserting(snapshot: Snapshot, event: PostSecureEvent, env: Machin
 
     // §5 — the  resolution.
     case 'PTT_DOWN':
-      return step('inserting', { ...ctx, pendingStart: true }, [
-        { type: 'log', level: 'debug', message: 'ptt_down queued while inserting' },
-      ]);
     case 'PTT_UP':
-      return step('inserting', { ...ctx, pendingStart: false }, []);
+    case 'TOGGLE':
+      return queuePress(snapshot, event);
 
     case 'SESSION_ERROR':
       return finishInsert(
@@ -1373,7 +1579,6 @@ function reduceInserting(snapshot: Snapshot, event: PostSecureEvent, env: Machin
         },
       ]);
 
-    case 'TOGGLE':
     case 'RETRY_INSERT':
     case 'INSERT_TEXT':
     case 'FRONTMOST':
@@ -1382,6 +1587,7 @@ function reduceInserting(snapshot: Snapshot, event: PostSecureEvent, env: Machin
     case 'LEVEL':
     case 'TICK':
     case 'SILENCE_GATED':
+    case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while inserting', event);
   }
 }
@@ -1457,6 +1663,15 @@ function reduceBlocked(snapshot: Snapshot, event: PostSecureEvent, env: MachineE
     case 'INSERT_RESULT':
       return finishInsert(snapshot, event.outcome, env);
 
+    case 'SILENCE_GATED':
+      // The orchestrator dropped the cut-off take as a silent tap and aborted
+      // its turn: no `TURN_ENDED` is coming, and there are no words to keep
+      // (the gate requires none). Let the session go, or clearing Secure Input
+      // would wait for a turn that no longer exists.
+      return step('blocked', { ...ctx, sessionId: null, committed: [], interim: '' }, [
+        { type: 'log', level: 'info', message: 'silence gate dropped a short silent tap' },
+      ]);
+
     case 'SESSION_ERROR': {
       // A turn that dies while blocked used to have everything it had produced
       // cleared with nothing but a log line — the same silent loss as BUG-3,
@@ -1499,7 +1714,7 @@ function reduceBlocked(snapshot: Snapshot, event: PostSecureEvent, env: MachineE
     case 'RECORDING_CAP_REACHED':
     case 'LEVEL':
     case 'TICK':
-    case 'SILENCE_GATED':
+    case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while blocked', event);
   }
 }

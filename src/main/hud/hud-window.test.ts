@@ -18,6 +18,8 @@ interface FakeWindow {
   ignoreMouse: boolean | null;
   ignoreForward: boolean;
   sent: unknown[];
+  /** Whether the window was visible at the moment of each `sent` entry. */
+  sentWhileVisible: boolean[];
 }
 
 let fake: FakeWindow;
@@ -48,7 +50,10 @@ vi.mock('electron', () => {
     loadFile = (): Promise<void> => Promise.resolve();
     loadURL = (): Promise<void> => Promise.resolve();
     webContents = {
-      send: (_channel: string, message: unknown): void => void fake.sent.push(message),
+      send: (_channel: string, message: unknown): void => {
+        fake.sent.push(message);
+        fake.sentWhileVisible.push(fake.visible);
+      },
     };
   }
   return {
@@ -91,6 +96,7 @@ beforeEach(() => {
     ignoreMouse: null,
     ignoreForward: false,
     sent: [],
+    sentWhileVisible: [],
   };
 });
 
@@ -182,6 +188,41 @@ describe('dwell and fade', () => {
     expect(hidden).toBe(1);
     hud.hide();
     expect(hidden).toBe(1);
+  });
+});
+
+describe('hidden reaches the renderer', () => {
+  const HIDDEN = { type: 'hud', view: { kind: 'hidden' } };
+
+  it('tells the renderer once the window is down, so the waveform unmounts', async () => {
+    // The idle-CPU bug: `hide()` hid the window and never told the page, so a
+    // cancelled recording kept its 60 fps waveform loop running unseen.
+    const hud = await shown(HOLD);
+    hud.hide();
+    expect(fake.sent.at(-1)).toEqual(HIDDEN);
+    // Sent after the window went down: no empty frame on screen.
+    expect(fake.sentWhileVisible.at(-1)).toBe(false);
+  });
+
+  it('broadcasts hidden as well, so the settings preview stays consistent', async () => {
+    const broadcast: unknown[] = [];
+    const hud = new HudWindow(createLogger('test'), (message) => void broadcast.push(message));
+    await hud.create();
+    hud.show(HOLD);
+    hud.hide();
+    expect(broadcast).toEqual([
+      { type: 'hud', view: HOLD },
+      { type: 'hud', view: { kind: 'hidden' } },
+    ]);
+  });
+
+  it('sends it on the dwell hide too, and not again for a second hide', async () => {
+    const hud = await shown(ERROR);
+    await vi.advanceTimersByTimeAsync(ERROR_DWELL + FRAME);
+    expect(fake.sent.at(-1)).toEqual(HIDDEN);
+    const count = fake.sent.length;
+    hud.hide();
+    expect(fake.sent.length).toBe(count);
   });
 });
 

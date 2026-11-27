@@ -617,6 +617,14 @@ describe('W0 timing channel', () => {
     expect(joined).not.toContain('secret');
   });
 
+  it('hands the device transport to the machine for the no-speech hint', () => {
+    const { orchestrator, audio } = harness({ announceStart: false });
+    orchestrator.dispatch({ type: 'PTT_DOWN', ts: 1 });
+    expect(orchestrator.snapshot.ctx.inputTransport).toBeNull();
+    audio.handlers?.onStarted(16_000, { transport: 'built_in', sampleRateHz: 48_000 });
+    expect(orchestrator.snapshot.ctx.inputTransport).toBe('built_in');
+  });
+
   it('omits device_ fields from the summary when the adapter reported nothing', () => {
     const lines: string[] = [];
     addLogSink((_line, record) => {
@@ -631,6 +639,67 @@ describe('W0 timing channel', () => {
     const summaryLine = lines.find((l) => l.includes('event=summary'));
     expect(summaryLine).toBeDefined();
     expect(summaryLine).not.toContain('device_');
+  });
+});
+
+describe('a helper restart mid-hold ends the hold (B3)', () => {
+  it('finishes a hold recording as if Fn had been released', () => {
+    const { orchestrator, audio, helper } = harness();
+    orchestrator.dispatch({ type: 'PTT_DOWN', ts: 1 });
+    const sessionId = orchestrator.snapshot.ctx.sessionId;
+    orchestrator.helperRestarting();
+
+    // Released, not cancelled: the turn goes on to be transcribed and typed.
+    expect(orchestrator.snapshot.state).toBe('processing');
+    expect(audio.stopped).toEqual([sessionId]);
+    expect(audio.cancelled).toEqual([]);
+    expect(helper.mutes.at(-1)).toBe('unmute');
+  });
+
+  it('leaves hands-free alone: it needs no key held', () => {
+    const { orchestrator } = harness();
+    orchestrator.dispatch({ type: 'TOGGLE', ts: 1 });
+    orchestrator.helperRestarting();
+    expect(orchestrator.snapshot.state).toBe('recording');
+  });
+
+  it('clears a hold queued while busy, so its drain cannot start a stuck recording', () => {
+    const { orchestrator } = harness();
+    orchestrator.dispatch({ type: 'PTT_DOWN', ts: 1 });
+    orchestrator.dispatch({ type: 'PTT_UP', ts: 2 });
+    orchestrator.dispatch({ type: 'PTT_DOWN', ts: 3 });
+    expect(orchestrator.snapshot.ctx.pendingStart).toBe('hold');
+    orchestrator.helperRestarting();
+    expect(orchestrator.snapshot.ctx.pendingStart).toBeNull();
+  });
+
+  it('does nothing while idle', () => {
+    const { orchestrator } = harness();
+    const before = orchestrator.snapshot;
+    orchestrator.helperRestarting();
+    expect(orchestrator.snapshot).toBe(before);
+  });
+});
+
+describe('preview text left at transcript.done is counted (F5)', () => {
+  it('puts the count on the turn-done line, never the text', () => {
+    const lines: string[] = [];
+    const counts: unknown[] = [];
+    addLogSink((line, record) => {
+      if (record.msg !== 'turn done') return;
+      lines.push(line);
+      counts.push(record.fields?.['interim_chars_at_done']);
+    });
+    const { orchestrator, audio, stt } = harness({ config: { silenceGate: false } });
+    orchestrator.dispatch({ type: 'PTT_DOWN', ts: 1 });
+    stt.only.handlers.onFinal('The confirmed part.');
+    stt.only.handlers.onInterim('secret tail words');
+    orchestrator.dispatch({ type: 'PTT_UP', ts: 2 });
+    audio.drain();
+    stt.only.handlers.onDone(2);
+
+    expect(counts).toEqual([17]);
+    expect(lines.join('\n')).not.toContain('secret');
   });
 });
 
