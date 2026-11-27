@@ -350,7 +350,7 @@ function main(): void {
   };
 
   cancelFromEscape = () => {
-    orchestrator.dispatch({ type: 'CANCEL' });
+    orchestrator.dispatch({ type: 'ESCAPE' });
   };
 
   orchestrator.start();

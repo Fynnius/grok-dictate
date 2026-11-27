@@ -74,6 +74,19 @@ export const BACKLOG_MAX_CHUNKS = 1024;
 export const NO_SPEECH_TIMEOUT_MS = 10_000;
 
 /**
+ * How long a first Escape during a hands-free take waits for the second one
+ * that actually cancels it.
+ *
+ * Escape is taken system-wide for the whole take, and hands-free takes run for
+ * minutes while the user works in other apps — closing a dialog, leaving insert
+ * mode in vim — so one stray press used to throw away a long dictation
+ * (docs/analysis-2026-11-27/02-audio-truncation.md, side note). **Chosen, not
+ * measured:** long enough for a deliberate double press, short enough that two
+ * unrelated presses rarely land inside it.
+ */
+export const ESCAPE_CONFIRM_MS = 1_500;
+
+/**
  * Below this loudest-chunk RMS (normalised 0..1, one value per 100 ms chunk),
  * nothing reached the microphone that could have been speech. A muted or
  * permission-denied device, or a Bluetooth headset whose hands-free link never

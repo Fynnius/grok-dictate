@@ -26,7 +26,7 @@ import type {
 import type { AppError } from '@shared/result.js';
 import type { LogLevel } from '@shared/logger.js';
 import { stitchSegments } from '@shared/stitch.js';
-import { SILENT_PEAK } from '@shared/constants.js';
+import { ESCAPE_CONFIRM_MS, SILENT_PEAK } from '@shared/constants.js';
 
 /* ------------------------------------------------------------------ *
  * Events in
@@ -44,6 +44,13 @@ export type SessionEvent =
    */
   | { type: 'INSERT_TEXT'; text: string }
   | { type: 'CANCEL' }
+  /**
+   * Escape, from the global shortcut. A single press cancels like `CANCEL`,
+   * except in a hands-free recording, where it arms and a second press within
+   * `ESCAPE_CONFIRM_MS` cancels. `CANCEL` stays immediate: it is the pill's ✕
+   * and the tray, which nobody presses by accident.
+   */
+  | { type: 'ESCAPE' }
   /**
    * `holder` is nullish on the wire and here: absent or `null` means
    * "unknown", which covers both `enabled: false` and a holder the helper
@@ -80,7 +87,7 @@ export type SessionEvent =
  * state (contract §8). The sub-reducers take this narrower type so TypeScript
  * can prove their switches are exhaustive.
  */
-type PostSecureEvent = Exclude<SessionEvent, { type: 'SECURE_INPUT' }>;
+type PostSecureEvent = Exclude<SessionEvent, { type: 'SECURE_INPUT' } | { type: 'ESCAPE' }>;
 
 /* ------------------------------------------------------------------ *
  * Effects out
@@ -214,6 +221,11 @@ export interface SessionContext {
    * and ⌃⌘V — never typed, nothing on screen. See `finishCutOffTurn`.
    */
   readonly cutOffBySecureInput: boolean;
+  /**
+   * When the first Escape of a hands-free take was pressed, while the second
+   * one that would cancel is still awaited; `null` otherwise. See `reduceEscape`.
+   */
+  readonly escapeAt: number | null;
 }
 
 export interface Snapshot {
@@ -272,6 +284,7 @@ export const INITIAL_CONTEXT: SessionContext = {
   silenceGate: true,
   muteWhileRecording: true,
   cutOffBySecureInput: false,
+  escapeAt: null,
 };
 
 export const INITIAL_SNAPSHOT: Snapshot = { state: 'idle', ctx: INITIAL_CONTEXT };
@@ -382,6 +395,7 @@ function recordingView(ctx: SessionContext): HudView {
     // silence gate; it must not reach the overlay.
     interim: '',
     mode: ctx.mode,
+    ...(ctx.escapeAt === null ? {} : { cancelArmed: true as const }),
   };
 }
 
@@ -503,6 +517,7 @@ function startSession(ctx: SessionContext, mode: SessionMode, env: MachineEnv): 
     silenceGate: env.silenceGate?.() ?? true,
     muteWhileRecording: env.muteWhileRecording?.() ?? true,
     cutOffBySecureInput: false,
+    escapeAt: null,
     // The frame below counts: the first `LEVEL` of a turn arrives ~100 ms later
     // and has nothing to add to it.
     hudFrameAt: startedAt,
@@ -1179,6 +1194,8 @@ export function reduce(snapshot: Snapshot, event: SessionEvent, env: MachineEnv)
     ]);
   }
 
+  if (event.type === 'ESCAPE') return reduceEscape(snapshot, env);
+
   if (isStale(ctx, event)) {
     return ignored(snapshot, 'event belongs to a superseded session', event);
   }
@@ -1195,6 +1212,36 @@ export function reduce(snapshot: Snapshot, event: SessionEvent, env: MachineEnv)
     case 'blocked':
       return reduceBlocked(snapshot, event, env);
   }
+}
+
+/**
+ * Escape: cancel, but ask twice in a hands-free recording.
+ *
+ * A hands-free take can run for minutes while the user works elsewhere, and
+ * Escape is an everyday key there; one stray press threw the whole take away.
+ * Hold mode keeps the single press — a finger is on Fn, the take is short, and
+ * Escape is the "oh no" reflex. So does `processing`: the user has just ended
+ * the take and an Escape a moment later is meant.
+ */
+function reduceEscape(snapshot: Snapshot, env: MachineEnv): Step {
+  const { state, ctx } = snapshot;
+  if (state !== 'recording' || ctx.mode !== 'toggle') {
+    return reduce(snapshot, { type: 'CANCEL' }, env);
+  }
+  const now = env.now();
+  if (ctx.escapeAt !== null && now - ctx.escapeAt <= ESCAPE_CONFIRM_MS) {
+    return reduce(snapshot, { type: 'CANCEL' }, env);
+  }
+  // Not coalesced: the hint has to appear on this press, not on the next tick.
+  const next = { ...ctx, escapeAt: now, hudFrameAt: now };
+  return step('recording', next, [
+    { type: 'hud', view: recordingView(next) },
+    {
+      type: 'log',
+      level: 'info',
+      message: 'escape pressed during a hands-free take — waiting for a second press to cancel',
+    },
+  ]);
 }
 
 function reduceIdle(snapshot: Snapshot, event: PostSecureEvent, env: MachineEnv): Step {
@@ -1378,14 +1425,18 @@ function reduceRecording(snapshot: Snapshot, event: PostSecureEvent, env: Machin
         env.now(),
       );
 
-    case 'TICK':
-      return recordingFrame(
-        {
-          ...ctx,
-          elapsedMs: ctx.startedAt === null ? 0 : Math.max(0, event.now - ctx.startedAt),
-        },
-        event.now,
-      );
+    case 'TICK': {
+      const next = {
+        ...ctx,
+        elapsedMs: ctx.startedAt === null ? 0 : Math.max(0, event.now - ctx.startedAt),
+      };
+      if (ctx.escapeAt !== null && event.now - ctx.escapeAt > ESCAPE_CONFIRM_MS) {
+        // The second Escape never came: take the hint down now, uncoalesced.
+        const disarmed = { ...next, escapeAt: null, hudFrameAt: event.now };
+        return step('recording', disarmed, [{ type: 'hud', view: recordingView(disarmed) }]);
+      }
+      return recordingFrame(next, event.now);
+    }
 
     case 'SESSION_ERROR':
       return toIdleWithError(ctx, event.error);

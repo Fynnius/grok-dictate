@@ -18,6 +18,10 @@
  * hundred milliseconds (docs/spike-results.md: 318–344 ms end-of-audio to
  * `speech_final`). `inserting` is not armed, because `state-machine.md` §3
  * ignores `CANCEL` there — an insert already dispatched cannot be recalled.
+ *
+ * A press is dispatched as `ESCAPE`, not `CANCEL`: in a hands-free recording
+ * the reducer wants a second press within `ESCAPE_CONFIRM_MS` before it throws
+ * the take away (`reduceEscape` in `src/main/state/machine.ts`).
  */
 
 import type { SessionState } from '@contracts/events.js';
@@ -75,7 +79,7 @@ export class EscapeCancel {
 
   #arm(): void {
     const ok = this.#registrar.register(ESCAPE_ACCELERATOR, () => {
-      this.#log.info('escape pressed — cancelling the turn');
+      this.#log.info('escape pressed');
       this.#onCancel();
     });
     if (!ok) {

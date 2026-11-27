@@ -2066,3 +2066,85 @@ describe('the reducer stays a pure (state, event) → {state, effects}', () => {
     expect(Array.isArray(stepped.effects)).toBe(true);
   });
 });
+
+describe('Escape asks twice during a hands-free take', () => {
+  /** A clock the test moves by hand; `now()` does not advance it. */
+  function clockEnv(): { env: MachineEnv; advance: (ms: number) => number } {
+    let n = 0;
+    let t = 1_000_000;
+    return {
+      env: { newSessionId: () => `s${String(++n)}`, now: () => t },
+      advance: (ms) => (t += ms),
+    };
+  }
+
+  it('arms on the first press and shows the hint, without cancelling', () => {
+    const { env, advance } = clockEnv();
+    const started = run([{ type: 'TOGGLE', ts: 1 }], env);
+    advance(30_000);
+    const { snapshot, effects } = run([{ type: 'ESCAPE' }], env, started.snapshot);
+
+    expect(snapshot.state).toBe('recording');
+    expect(kinds(effects)).not.toContain('cancel_capture');
+    expect(huds(effects).at(-1)?.view).toMatchObject({ kind: 'recording', cancelArmed: true });
+  });
+
+  it('cancels on a second press inside the window', () => {
+    const { env, advance } = clockEnv();
+    let { snapshot } = run([{ type: 'TOGGLE', ts: 1 }, { type: 'ESCAPE' }], env);
+    advance(1_000);
+    const step = run([{ type: 'ESCAPE' }], env, snapshot);
+    snapshot = step.snapshot;
+
+    expect(snapshot.state).toBe('idle');
+    expect(kinds(step.effects)).toContain('cancel_capture');
+    expect(inserts(step.all)).toHaveLength(0);
+  });
+
+  it('takes the hint down once the window passes, and a later press arms again', () => {
+    const { env, advance } = clockEnv();
+    const armed = run([{ type: 'TOGGLE', ts: 1 }, { type: 'ESCAPE' }], env);
+    const expired = run([{ type: 'TICK', now: advance(1_600) }], env, armed.snapshot);
+
+    expect(expired.snapshot.ctx.escapeAt).toBeNull();
+    const view = huds(expired.effects).at(-1)?.view;
+    expect(view?.kind).toBe('recording');
+    expect(view).not.toHaveProperty('cancelArmed');
+
+    const again = run([{ type: 'ESCAPE' }], env, expired.snapshot);
+    expect(again.snapshot.state).toBe('recording');
+  });
+
+  it('still cancels a hold on the first press', () => {
+    const { snapshot, effects } = run([{ type: 'PTT_DOWN', ts: 1 }, { type: 'ESCAPE' }]);
+    expect(snapshot.state).toBe('idle');
+    expect(kinds(effects)).toContain('cancel_capture');
+  });
+
+  it('still cancels processing on the first press', () => {
+    const { snapshot } = run([
+      { type: 'TOGGLE', ts: 1 },
+      { type: 'TOGGLE', ts: 2 },
+      { type: 'ESCAPE' },
+    ]);
+    expect(snapshot.state).toBe('idle');
+  });
+
+  it('does not carry an armed Escape into the next take', () => {
+    const { env } = clockEnv();
+    const first = run(
+      [{ type: 'TOGGLE', ts: 1 }, { type: 'ESCAPE' }, { type: 'TOGGLE', ts: 2 }],
+      env,
+    );
+    const cancelled = run([{ type: 'CANCEL' }], env, first.snapshot);
+    const next = run([{ type: 'TOGGLE', ts: 3 }], env, cancelled.snapshot);
+    expect(next.snapshot.ctx.escapeAt).toBeNull();
+    const view = huds(next.effects).at(-1)?.view;
+    expect(view).not.toHaveProperty('cancelArmed');
+  });
+
+  it('keeps the pill ✕ immediate', () => {
+    const { snapshot } = run([{ type: 'TOGGLE', ts: 1 }, { type: 'CANCEL' }]);
+    expect(snapshot.state).toBe('idle');
+  });
+});

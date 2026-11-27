@@ -30,6 +30,20 @@ const ALL_VIEWS: HudView[] = [
 ];
 
 describe('present', () => {
+  it('asks for a second Escape in words, keeping the hands-free buttons', () => {
+    const p = present({
+      kind: 'recording',
+      elapsedMs: 0,
+      level: 0,
+      interim: '',
+      mode: 'toggle',
+      cancelArmed: true,
+    });
+    expect(p.message?.title).toBe('Press Esc again to cancel');
+    expect(p.message?.actions).toEqual([]);
+    expect(p.capsule).toEqual({ kind: 'waveform', buttons: true });
+  });
+
   it('handles every HudView kind without throwing', () => {
     for (const view of ALL_VIEWS) expect(() => present(view)).not.toThrow();
   });

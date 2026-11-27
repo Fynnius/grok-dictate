@@ -46,9 +46,10 @@ export function sameHudView(a: HudView, b: HudView): boolean {
  * - `capsule`          — only the bottom capsule (waveform / spinner / check).
  * - `capsule-message`  — the capsule plus the transient message pill above it,
  *                        for the states that need words: `blocked` (Secure
- *                        Input) and `error` (auth / no speech). Insert
- *                        outcomes stay in the capsule — a paragraph overlay
- *                        over the document was not wanted.
+ *                        Input), `error` (auth / no speech), and a
+ *                        hands-free recording waiting for a second Escape.
+ *                        Insert outcomes stay in the capsule — a paragraph
+ *                        overlay over the document was not wanted.
  */
 export type HudLayer = 'none' | 'capsule' | 'capsule-message';
 
@@ -57,6 +58,8 @@ export function hudLayer(view: HudView): HudLayer {
     case 'hidden':
       return 'none';
     case 'recording':
+      // The one recording frame with words: "press Esc again to cancel".
+      return view.cancelArmed === true ? 'capsule-message' : 'capsule';
     case 'processing':
     case 'inserted':
     case 'not_inserted':

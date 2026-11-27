@@ -27,6 +27,7 @@ Dictating with AirPods connected works again, the app stops costing CPU while it
 
 ### Changed
 
+- **Escape asks twice during a hands-free take.** The first press shows "Press Esc again to cancel"; a second within 1.5 s cancels. Escape is taken system-wide while dictating, so one stray press in another app used to throw away a long take. A hold and the processing moment after a take still cancel on one press, and the pill's ✕ stays immediate.
 - **Connecting right after wake.** A network error before the speech service answers is retried for up to 5 s while recording continues.
 - **The Grok CLI login is renewed only when dictation uses it**, never blocks startup unless the token has expired, and pauses while the Mac sleeps.
 - **The sign-in window matches Dictation via.** A grok.com user is no longer asked for an API key at every launch.

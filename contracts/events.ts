@@ -120,7 +120,19 @@ export type NotInsertedReason =
  */
 export type HudView =
   | { kind: 'hidden' }
-  | { kind: 'recording'; elapsedMs: number; level: number; interim: string; mode: SessionMode }
+  | {
+      kind: 'recording';
+      elapsedMs: number;
+      level: number;
+      interim: string;
+      mode: SessionMode;
+      /**
+       * Hands-free only: Escape was pressed once and a second press within
+       * `ESCAPE_CONFIRM_MS` cancels. Absent otherwise, so every other recording
+       * frame keeps its shape.
+       */
+      cancelArmed?: true;
+    }
   | { kind: 'processing'; interim: string }
   | { kind: 'inserted'; text: string; tier: InsertTier; verified: boolean | null }
   | { kind: 'not_inserted'; text: string; reason: NotInsertedReason; detail: string | null }

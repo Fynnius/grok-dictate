@@ -217,7 +217,15 @@ export function present(view: HudView): HudPresentation {
         tone: nearingCap ? 'warning' : 'recording',
         label: nearingCap ? `${listening} — one minute left` : listening,
         capsule: { kind: 'waveform', buttons: view.mode === 'toggle' },
-        message: null,
+        message:
+          view.cancelArmed === true
+            ? {
+                title: 'Press Esc again to cancel',
+                body: null,
+                detail: null,
+                actions: [],
+              }
+            : null,
         liveText: null,
       };
     }

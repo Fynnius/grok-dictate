@@ -29,6 +29,19 @@ describe('hudLayer', () => {
   it('hides for hidden', () => {
     expect(hudLayer(VIEWS.hidden)).toBe('none');
   });
+
+  it('adds the message pill while a hands-free take waits for a second Escape', () => {
+    expect(
+      hudLayer({
+        kind: 'recording',
+        elapsedMs: 0,
+        level: 0,
+        interim: '',
+        mode: 'toggle',
+        cancelArmed: true,
+      }),
+    ).toBe('capsule-message');
+  });
 });
 
 describe('hudInteractive', () => {

@@ -101,6 +101,8 @@ Carried alongside the state; not part of it.
 | `TOGGLE` when `mode=toggle` | `processing`                 | `stop_capture`, `unmute_output`, `finish_stt`, `hud(processing)`, `cue(stop)`                                                   |
 | `PTT_DOWN`                  | —                            | already recording; must not reset `mode`                                                                                        |
 | `CANCEL`                    | `idle`                       | `cancel_capture`, `abort_stt`, `unmute_output`, `hud(hidden)` — nothing inserted, nothing stored                                |
+| `ESCAPE` when `mode=hold`   | as `CANCEL`                  | one press cancels a hold                                                                                                        |
+| `ESCAPE` when `mode=toggle` | `recording` or as `CANCEL`   | first press arms (`hud(recording, cancelArmed)`); a second within `ESCAPE_CONFIRM_MS` cancels — see §15.5                       |
 | `TRANSCRIPT_INTERIM`        | `recording`                  | `hud(recording)` with the new preview                                                                                           |
 | `TRANSCRIPT_FINAL`          | `recording`                  | append to `committed`; **not inserted yet** — see §7                                                                            |
 | `FRONTMOST`                 | `recording`                  | records `targetBundleId`                                                                                                        |
@@ -373,3 +375,9 @@ With the turn still in flight, clearing now goes to `processing` with `cutOffByS
 - Esc cancels it like any processing turn. Secure Input returning goes back to `blocked` without a second error cue.
 
 The turn always ends: the STT client's finish timeout and liveness watchdog both apply (§12). One gap had to be closed for that to hold. A cut-off take the orchestrator's silence gate drops has its turn aborted, so no `TURN_ENDED` follows. `SILENCE_GATED` in `blocked` therefore now lets the session go; it was ignored before.
+
+### 15.5 Escape asks twice during a hands-free take
+
+The global Escape shortcut dispatches `ESCAPE`; the pill's ✕ and the tray still dispatch `CANCEL`, which stays immediate. `ESCAPE` is `CANCEL` everywhere except a `recording` with `mode=toggle`, where the first press sets `escapeAt` and shows `hud(recording)` with `cancelArmed: true` ("Press Esc again to cancel" in the message pill). A second `ESCAPE` within `ESCAPE_CONFIRM_MS` (1.5 s) cancels; the first `TICK` after the window clears `escapeAt` and takes the hint down. A new take always starts with `escapeAt = null`.
+
+Why only there: a hands-free take runs for minutes while the user works in other apps, where Escape is an everyday key, and one stray press threw the whole take away (25 of 140 turns in the analysed logs were Esc cancels, some after more than a minute of speech). A hold is short with a finger on Fn, and an Escape in `processing` follows a deliberate stop, so both keep the single press.
