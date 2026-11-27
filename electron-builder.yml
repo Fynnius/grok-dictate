@@ -31,10 +31,6 @@ files:
   - '!**/* [0-9]'
   - package.json
 
-# The UI is English only; the other Chromium locale packs were 47 MB.
-electronLanguages:
-  - en
-
 # The Swift binaries. Lookup checks `process.resourcesPath` second, after the
 # `GROK_DICTATE_HELPER` / `GROK_DICTATE_CAPTURE` override and before the
 # development tree, so this is the path a packaged build resolves.
