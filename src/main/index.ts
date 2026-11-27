@@ -145,6 +145,24 @@ function main(): void {
   const stt = createSttClient(log, auth, grokCom);
   const preview = createHudPreview(hud);
   let signedIn = false;
+  let grokComSignedIn = false;
+  // Registered before `createTray`, whose own listeners on the same events
+  // re-render the menu: listeners run in order, so the tray reads the new value
+  // rather than the one before it.
+  auth.onChange((status) => {
+    signedIn = status.state === 'signed-in';
+  });
+  grokCom.onChange((next) => {
+    grokComSignedIn = next;
+  });
+  /**
+   * Sign-in follows Dictation via. A grok.com user with a session needs no xAI
+   * login, and was shown the API-key window on every launch (03 #4).
+   */
+  const transportSignedIn = (): boolean =>
+    config.get().sttTransport === 'grok-com' ? grokComSignedIn : signedIn;
+  const openTransportSignIn = (): Promise<unknown> =>
+    config.get().sttTransport === 'grok-com' ? grokComSignIn.open() : signIn.open();
   // Late-bound: `createTray` runs before the orchestrator exists, same cycle as
   // `cancelFromEscape`. Both the IPC `copy` message and a History-submenu click
   // reach the pasteboard through this function.
@@ -158,9 +176,16 @@ function main(): void {
     previewHud: (view, delayMs) => {
       preview.show(view, delayMs);
     },
-    getSignedIn: () => signedIn,
-    onAuthChange: (listener) => auth.onChange(() => listener()),
-    openSignIn: () => signIn.open(),
+    getSignedIn: transportSignedIn,
+    onAuthChange: (listener) => {
+      const offAuth = auth.onChange(() => listener());
+      const offGrokCom = grokCom.onChange(() => listener());
+      return () => {
+        offAuth();
+        offGrokCom();
+      };
+    },
+    openSignIn: openTransportSignIn,
     copyText: (text) => copyPlainText(text),
   });
 
@@ -170,7 +195,6 @@ function main(): void {
   };
 
   auth.onChange((status) => {
-    signedIn = status.state === 'signed-in';
     broadcast({ type: 'auth-updated', status });
     if (status.state === 'signed-in') signIn.close();
   });
@@ -532,15 +556,19 @@ function main(): void {
     } else {
       void auth.renewIfExpiringSoon();
     }
+    // Before `refresh`, whose `onChange` is what re-renders the tray.
+    grokComSignedIn = await grokCom.hasSession();
     const status = await auth.refresh();
     log.info('grok-dictate ready', {
       helper: native.isReady,
       configIssues: config.loadIssues.length,
       logFile: logFilePath(logsDir),
+      transport: config.get().sttTransport,
       auth: status.state === 'signed-in' ? status.source : status.state,
+      grokCom: grokComSignedIn,
     });
-    if (status.state !== 'signed-in') {
-      await signIn.open();
+    if (!transportSignedIn()) {
+      await openTransportSignIn();
     }
     // From here the token is kept alive in the background, so a dictation should
     // never meet an expired one.
