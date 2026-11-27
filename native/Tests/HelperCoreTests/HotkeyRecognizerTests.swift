@@ -183,26 +183,64 @@ struct HotkeyRecognizerTests {
         #expect(actions == [.pttDown, .toggle, .pttUp])
     }
 
-    @Test("reset clears a stuck Fn so the next press is seen")
-    func resetClearsLatch() {
-        // Events that happen while the tap is disabled are never delivered. If
-        // Fn is released during that window, `fnIsDown` would stay true for ever
-        // and push-to-talk would be dead until a restart — a silent failure
-        // inside the recovery from another silent failure.
+    @Test("an Fn released while the tap was down is reported as ptt_up")
+    func resyncReportsMissedRelease() {
+        // Events that happen while the tap is disabled are never delivered. The
+        // old recovery cleared the latch silently, so the app never heard the
+        // release and a hold recording stuck with the mic open.
         let recognizer = HotkeyRecognizer()
         #expect(recognizer.handle(flagsChanged(fn: true)).actions == [.pttDown])
-        recognizer.reset()
+        #expect(recognizer.resynchronize(fnHeld: false) == [.pttUp])
+        // Reported once, and the next press is seen.
+        #expect(recognizer.resynchronize(fnHeld: false) == [])
         #expect(recognizer.handle(flagsChanged(fn: true)).actions == [.pttDown])
     }
 
-    @Test("reset clears a pending swallowed key-up")
-    func resetClearsSwallowedKeys() {
+    @Test("an Fn still held across the gap reports its real release later")
+    func resyncKeepsAHeldFn() {
+        // Clearing the latch here would turn the eventual release into a
+        // non-event — the same stuck recording by another route.
+        let recognizer = HotkeyRecognizer()
+        _ = recognizer.handle(flagsChanged(fn: true))
+        #expect(recognizer.resynchronize(fnHeld: true) == [])
+        #expect(recognizer.handle(flagsChanged(fn: false)).actions == [.pttUp])
+    }
+
+    @Test("an Fn found held at install reports its release, not a late press")
+    func resyncLearnsAHeldFn() {
+        // A helper restarted while the user holds Fn: the app is recording from
+        // the old helper's ptt_down, and the release is what ends it. No
+        // ptt_down now — the press was missed, and starting late would surprise.
+        let recognizer = HotkeyRecognizer()
+        #expect(recognizer.resynchronize(fnHeld: true) == [])
+        #expect(recognizer.isPushToTalkHeld)
+        #expect(recognizer.handle(flagsChanged(fn: false)).actions == [.pttUp])
+    }
+
+    @Test("nothing is reported when Fn was never down")
+    func resyncIsQuietWhenIdle() {
+        let recognizer = HotkeyRecognizer()
+        #expect(recognizer.resynchronize(fnHeld: false) == [])
+        #expect(recognizer.handle(flagsChanged(fn: true)).actions == [.pttDown])
+    }
+
+    @Test("a missed release is not reported as push-to-talk when Fn is not bound to it")
+    func resyncRespectsTheBinding() {
+        let recognizer = HotkeyRecognizer(
+            configuration: HotkeyConfiguration(ptt: .fnSpace, toggle: .fnSpace, retry: .ctrlCmdV)
+        )
+        _ = recognizer.handle(flagsChanged(fn: true))
+        #expect(recognizer.resynchronize(fnHeld: false) == [])
+    }
+
+    @Test("resync clears a pending swallowed key-up")
+    func resyncClearsSwallowedKeys() {
         let recognizer = HotkeyRecognizer()
         _ = recognizer.handle(flagsChanged(fn: true))
         _ = recognizer.handle(
             KeyboardEvent(kind: .keyDown, keyCode: VirtualKey.space, flags: [.secondaryFn])
         )
-        recognizer.reset()
+        _ = recognizer.resynchronize(fnHeld: false)
         #expect(
             recognizer.handle(KeyboardEvent(kind: .keyUp, keyCode: VirtualKey.space, flags: []))
                 == .pass

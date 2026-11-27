@@ -53,6 +53,8 @@ First frame after start-up. `caps` lists the insertion tiers this build can actu
 
 `ts` is milliseconds since the Unix epoch from the helper's clock. Same machine as the app, so no skew correction; it exists to measure hold duration.
 
+**A `ptt_up` can arrive without a matching event (2026-11-27).** When the tap is re-armed or (re)installed, the helper reads Fn from the session's live modifier state. If it had reported Fn down and Fn is now up, it sends `ptt_up` then, with `ts` at the moment it noticed: the release happened while the tap could not see it. If Fn is found held at install, a later release is reported as `ptt_up` even though this helper never sent `ptt_down` (a helper restarted mid-hold). The app must treat a `ptt_up` outside a hold recording as a no-op, which it already does.
+
 **`retry_insert` re-runs the ladder against `lastTranscript`.** `route` is the current `insertMethod`; it is not a clipboard _read_, but under `auto`/`paste` it may write a promise the same way a normal insert does.
 
 **Fn/Fn+Space disambiguation is the app's problem, not the helper's.** The helper reports both `ptt_down` and a subsequent `toggle` verbatim. : the mic opens immediately on `ptt_down` and the WebSocket handshake window doubles as the disambiguation window — a timer before opening the mic would clip the first word.

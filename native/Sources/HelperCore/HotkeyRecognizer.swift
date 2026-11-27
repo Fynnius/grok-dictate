@@ -105,13 +105,26 @@ public final class HotkeyRecognizer {
         self.configuration = configuration
     }
 
-    /// Forget every latch. Called when the tap is rebuilt, because events that
-    /// happened while the tap was down were never seen: without this, an Fn
-    /// released during the gap leaves `fnIsDown` stuck true and the next press
-    /// emits nothing.
-    public func reset() {
-        fnIsDown = false
+    /// Bring the latches back in line with the keyboard after a gap in which
+    /// events were never seen — the tap re-armed after macOS disabled it, or a
+    /// tap (re)installed. `fnHeld` is Fn as the hardware has it *now*.
+    ///
+    /// A release that happened inside the gap is reported, not forgotten. The
+    /// version before this cleared `fnIsDown` silently, so an Fn let go while
+    /// the tap was down never produced `ptt_up` and a hold recording stuck —
+    /// mic open, output muted — until the next press or the 10 min cap.
+    ///
+    /// The latch then follows the hardware in both directions. Still held
+    /// keeps it set, so the real release still reports. Pressed inside the gap
+    /// sets it without a `ptt_down` — the press was missed and starting a
+    /// recording late would be a surprise — and its release then reports a
+    /// `ptt_up` the app was not waiting for, which it ignores outside a hold.
+    public func resynchronize(fnHeld: Bool) -> [HotkeyAction] {
+        let releaseWasMissed = fnIsDown && !fnHeld
+        fnIsDown = fnHeld
         swallowedKeyDowns.removeAll()
+        guard releaseWasMissed, configuration.ptt == .fn else { return [] }
+        return [.pttUp]
     }
 
     public var isPushToTalkHeld: Bool { fnIsDown }

@@ -49,12 +49,12 @@ struct TapHealthTests {
         #expect(logs.first?.1.contains("kCGEventTapDisabledByUserInput") == true)
     }
 
-    @Test("re-arming clears the recogniser's latches")
+    @Test("re-arming tells the controller to resynchronise the recogniser")
     func rearmNotifiesTheRecogniser() {
         // Events during the outage were never delivered. If Fn came up in that
-        // window, the recogniser still believes it is held and the next press
-        // emits nothing — a silent failure inside the recovery from a silent
-        // failure.
+        // window, the recogniser still believes it is held and the app never
+        // hears the release — a silent failure inside the recovery from a
+        // silent failure. `HotkeyRecognizerTests` covers what the resync does.
         let handle = FakeTapHandle(isEnabled: true)
         var rearmed = 0
         let monitor = TapHealthMonitor(handle: handle, log: { _, _ in }, onRearmed: { rearmed += 1 })

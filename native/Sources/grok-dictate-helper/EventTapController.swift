@@ -87,13 +87,19 @@ final class EventTapController {
             log: log,
             onRearmed: { [weak self] in
                 // Events that occurred while the tap was down were never seen.
-                // Without clearing the latches, an Fn released during the gap
-                // leaves the recogniser believing it is still held, and the
-                // next press emits nothing at all.
-                self?.recognizer.reset()
+                // An Fn released during the gap would otherwise leave the
+                // recogniser believing it is still held, and the app holding a
+                // recording open for a release it never hears about.
+                self?.resynchronizeWithKeyboard(after: "the event tap was down")
             }
         )
         self.health = health
+
+        // The recogniser outlives the tap: a tap torn down and installed again
+        // (Secure Input, a late Accessibility grant) keeps the same one, and
+        // the first install is where a helper restarted mid-hold learns that
+        // Fn is down.
+        resynchronizeWithKeyboard(after: "the event tap was being installed")
 
         let timer = Timer(timeInterval: watchdogInterval, repeats: true) { _ in
             health.checkAndRearmIfNeeded()
@@ -115,6 +121,17 @@ final class EventTapController {
         machPort = nil
         runLoopSource = nil
         health = nil
+    }
+
+    /// Read Fn from the session's live modifier state, which does not depend on
+    /// this tap having seen anything, and let the recogniser report a release
+    /// it missed (`HotkeyRecognizer.resynchronize`).
+    private func resynchronizeWithKeyboard(after gap: String) {
+        let fnHeld = CGEventSource.flagsState(.combinedSessionState).contains(.maskSecondaryFn)
+        let actions = recognizer.resynchronize(fnHeld: fnHeld)
+        guard !actions.isEmpty else { return }
+        log(.warn, "Fn was released while \(gap); reporting the release now")
+        onActions(actions, Int(Date().timeIntervalSince1970 * 1000))
     }
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
