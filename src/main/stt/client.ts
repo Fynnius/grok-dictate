@@ -55,6 +55,9 @@ import {
   BACKLOG_MAX_CHUNKS,
   BYTES_PER_SAMPLE,
   BYTES_PER_SECOND,
+  CHUNK_BYTES,
+  CHUNK_DURATION_MS,
+  END_OF_TURN_PADDING_MS,
   GROK_COM_ORIGIN,
   NO_SPEECH_TIMEOUT_MS,
   SAMPLE_RATE_HZ,
@@ -262,7 +265,9 @@ class SttTurnImpl implements SttTurn {
   #doneEmitted = false;
   #detectedLanguage: string | null = null;
   #attempt = 0;
+  /** Captured audio sent. The end-of-turn padding is counted apart from it. */
   #bytesSent = 0;
+  #paddingBytesSent = 0;
   #finalCount = 0;
   /**
    * Loudest 100 ms chunk RMS so far: the measure the state machine keeps as
@@ -838,6 +843,13 @@ class SttTurnImpl implements SttTurn {
   #sendEndOfTurn(): void {
     const socket = this.#socket;
     if (socket === null || socket.readyState !== WebSocket.OPEN) return;
+    // F7: give the server's VAD and decoder silence to settle the last word
+    // on. Whole zero chunks, sent here and nowhere else, so the captured audio
+    // and `#bytesSent` stay exactly what the microphone delivered.
+    for (let i = 0; i < END_OF_TURN_PADDING_MS / CHUNK_DURATION_MS; i++) {
+      socket.send(new Uint8Array(CHUNK_BYTES));
+      this.#paddingBytesSent += CHUNK_BYTES;
+    }
     // Spike 2 chose `audio.done`: same latency, and it is the only one that
     // yields `transcript.done` and lets the server close.
     const message = this.#options.useFinalize ? '{"type":"finalize"}' : '{"type":"audio.done"}';
@@ -845,7 +857,12 @@ class SttTurnImpl implements SttTurn {
     this.#log.debug('end of turn sent', {
       message,
       audioSec: Number((this.#bytesSent / BYTES_PER_SECOND).toFixed(2)),
+      paddingSec: this.#paddingSec(),
     });
+  }
+
+  #paddingSec(): number {
+    return Number((this.#paddingBytesSent / BYTES_PER_SECOND).toFixed(2));
   }
 
   /* ---------------- termination ---------------- */
@@ -860,16 +877,24 @@ class SttTurnImpl implements SttTurn {
     // Grok CLI parses and discards. It is audio-seconds for the whole session
     // (spike 4), which is the honest number to compare against billing, and the
     // only instrumentation that can answer §9.1's cost question.
+    //
+    // It counts our end-of-turn padding too. The log keeps the server's figure
+    // with `paddingSec` beside it (so `durationSec = sentSec + paddingSec` on a
+    // lossless stream); history and stats get the user's audio only.
+    const paddingSec = this.#paddingSec();
     this.#log.info('turn complete', {
       sessionId: this.#options.sessionId,
       durationSec,
+      paddingSec,
       finals: this.#finalCount,
       sentSec: Number((this.#bytesSent / BYTES_PER_SECOND).toFixed(2)),
       language: this.#detectedLanguage,
       wallMs: this.#deps.now() - this.#startedAt,
     });
 
-    this.#handlers.onDone(durationSec);
+    this.#handlers.onDone(
+      durationSec === null ? null : Math.max(0, Number((durationSec - paddingSec).toFixed(3))),
+    );
     this.#closeSocket();
   }
 

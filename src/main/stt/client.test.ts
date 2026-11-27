@@ -273,7 +273,15 @@ describe('connect-time PCM buffering', () => {
     await waitFor(() => server.text.length > 0);
 
     // Audio first, then `audio.done` — the other order ends the turn on nothing.
-    expect(server.messages.map((m) => m.kind)).toEqual(['binary', 'text']);
+    // The three chunks between them are the end-of-turn padding.
+    expect(server.messages.map((m) => m.kind)).toEqual([
+      'binary',
+      'binary',
+      'binary',
+      'binary',
+      'text',
+    ]);
+    expect(server.binary[0]?.[0]).toBe(7);
     expect(server.text[0]).toBe('{"type":"audio.done"}');
     expect(handlers.errors).toHaveLength(0);
   });
@@ -332,8 +340,12 @@ describe('transcript semantics (pipeline.rs:273-279)', () => {
     await waitFor(() => server.text.length > 0);
     server.done(12.865);
     await waitFor(() => handlers.dones.length === 1);
-    expect(handlers.dones).toEqual([12.865]);
+    // Less the 300 ms of padding the client added, which the server counts.
+    expect(handlers.dones).toEqual([12.565]);
     expect(handlers.errors).toHaveLength(0);
+
+    const complete = records.find((r) => r.msg === 'turn complete');
+    expect(complete?.fields).toMatchObject({ durationSec: 12.865, paddingSec: 0.3, sentSec: 0 });
   });
 
   it('survives unknown and unparseable frames', async () => {
@@ -365,6 +377,39 @@ describe('end of turn', () => {
     turn.finish();
     await waitFor(() => server.text.length === 1);
     expect(server.text[0]).toBe('{"type":"audio.done"}');
+  });
+
+  it('pads the end of the audio with 300 ms of whole zero chunks before audio.done (F7)', async () => {
+    const { turn, handlers } = start();
+    await waitFor(() => handlers.ready > 0);
+    turn.sendPcm(pcm(5));
+    turn.finish();
+    await waitFor(() => server.text.length === 1);
+
+    expect(server.messages.map((m) => m.kind)).toEqual([
+      'binary',
+      'binary',
+      'binary',
+      'binary',
+      'text',
+    ]);
+    const padding = server.binary.slice(1);
+    expect(padding.every((b) => b.byteLength === CHUNK_BYTES)).toBe(true);
+    expect(padding.every((b) => b.every((byte) => byte === 0))).toBe(true);
+  });
+
+  it('keeps sentSec to the captured audio and reports the padding beside it', async () => {
+    const { turn, handlers } = start();
+    await waitFor(() => handlers.ready > 0);
+    for (let i = 0; i < 10; i++) turn.sendPcm(pcm(5)); // 1.0 s captured
+    turn.finish();
+    await waitFor(() => server.text.length === 1);
+    server.done(1.3);
+    await waitFor(() => handlers.dones.length === 1);
+
+    expect(handlers.dones).toEqual([1]);
+    const complete = records.find((r) => r.msg === 'turn complete');
+    expect(complete?.fields).toMatchObject({ durationSec: 1.3, paddingSec: 0.3, sentSec: 1 });
   });
 
   it('sends finalize when configured, and ends the turn on the guard timer', async () => {

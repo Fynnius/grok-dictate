@@ -87,6 +87,21 @@ export const STT_CONNECT_TIMEOUT_MS = 15_000;
 export const STT_READY_TIMEOUT_MS = 10_000;
 
 /**
+ * Silence appended after the last captured chunk, before `audio.done`.
+ *
+ * Without it the stream ends on the last sample the microphone delivered, often
+ * mid-word, and the server's VAD and decoder have nothing to settle on: the
+ * last word is the one most often clipped or dropped. Trailing padding is
+ * standard practice for streaming ASR (docs/analysis-2026-11-27/02, F7).
+ * 300 ms is three whole chunks, so the 3,200-byte chunking is kept.
+ *
+ * Sent by the STT client only. The captured audio (history WAV, Retry buffer)
+ * never contains it, and the client reports `transcript.done`'s duration with
+ * the padding taken back out.
+ */
+export const END_OF_TURN_PADDING_MS = 300;
+
+/**
  * Silence, in ms, before the server declares end of utterance.
  *
  * **This is the one constant here that is deliberately not the Rust CLI's.**
