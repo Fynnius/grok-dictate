@@ -53,13 +53,32 @@ export const BYTES_PER_SECOND = SAMPLE_RATE_HZ * CHANNELS * BYTES_PER_SAMPLE;
 export const BACKLOG_MAX_CHUNKS = 1024;
 
 /**
- * How long a session may run without any transcript before teardown.
- * `pipeline.rs:198` (`NO_SPEECH_TIMEOUT = 10s`). Disarmed by the first
- * transcript, so long dictation with pauses is unaffected. It exists because
- * "macOS may return silence instead of an error" when mic permission is denied
- * (`pipeline.rs:200-209`).
+ * How long a session may run without any transcript before the STT client
+ * looks at the microphone level. `pipeline.rs:198` (`NO_SPEECH_TIMEOUT = 10s`).
+ * Disarmed by the first transcript, so long dictation with pauses is
+ * unaffected. It exists because "macOS may return silence instead of an error"
+ * when mic permission is denied (`pipeline.rs:200-209`).
+ *
+ * It ends the turn **only if the audio so far is silent** (`SILENT_PEAK`). The
+ * Rust original fired on time alone, and that killed 7 of ~100 real hands-free
+ * dictations with 9.8 s of sound already sent: a user who pauses before
+ * speaking, or speaks softly, can wait that long for a first partial
+ * (docs/analysis-2026-11-27/02-audio-truncation.md, F2).
  */
 export const NO_SPEECH_TIMEOUT_MS = 10_000;
+
+/**
+ * Below this loudest-chunk RMS (normalised 0..1, one value per 100 ms chunk),
+ * nothing reached the microphone that could have been speech. A muted or
+ * permission-denied device, or a Bluetooth headset whose hands-free link never
+ * came up, delivers exact digital silence (0.0); an open microphone in a quiet
+ * room reports room tone well above this. −54 dBFS sits between them.
+ *
+ * The same value and the same measure as `SILENT_PEAK` in
+ * `src/main/state/machine.ts`, which picks the no-speech copy from the
+ * `LEVEL` events — the RMS the capture helper computes for each chunk.
+ */
+export const SILENT_PEAK = 0.002;
 
 /** `streaming.rs:63-68` — 15 s on the WebSocket connect. */
 export const STT_CONNECT_TIMEOUT_MS = 15_000;

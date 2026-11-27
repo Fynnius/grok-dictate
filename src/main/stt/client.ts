@@ -53,9 +53,12 @@ import type {
 } from '@contracts/ports.js';
 import {
   BACKLOG_MAX_CHUNKS,
+  BYTES_PER_SAMPLE,
   BYTES_PER_SECOND,
   GROK_COM_ORIGIN,
   NO_SPEECH_TIMEOUT_MS,
+  SAMPLE_RATE_HZ,
+  SILENT_PEAK,
   STT_API_BASE,
   STT_CONNECT_TIMEOUT_MS,
   STT_READY_TIMEOUT_MS,
@@ -63,6 +66,7 @@ import {
 import { backoffDelayMs } from '@shared/backoff.js';
 import type { Logger } from '@shared/logger.js';
 import { appError, type AppError } from '@shared/result.js';
+import { pcmPeakRms } from '@shared/silence-gate.js';
 import { TranscriptAccumulator, parseServerFrame } from './frames.js';
 import { errorFromSttHandshake } from './handshake.js';
 import { buildSttUrl, checkTransportSecurity, selectKeyterms, sttUrlOptions } from './url.js';
@@ -165,7 +169,7 @@ type TimerName = 'ready' | 'noSpeech' | 'finish' | 'retry';
  * runs. Production always uses the constants, which carry their own citations.
  */
 export interface SttTimeouts {
-  /** `pipeline.rs:198` — 10 s, disarmed by the first transcript. */
+  /** `pipeline.rs:198` — 10 s, disarmed by the first transcript; fatal only on silence. */
   readonly noSpeechMs: number;
   /** `streaming.rs:154` — 10 s waiting for `transcript.created`. */
   readonly readyMs: number;
@@ -260,6 +264,15 @@ class SttTurnImpl implements SttTurn {
   #attempt = 0;
   #bytesSent = 0;
   #finalCount = 0;
+  /**
+   * Loudest 100 ms chunk RMS so far: the measure the state machine keeps as
+   * `peakLevel`, so both sides call the same take silent. The sample peak and
+   * the RMS of the whole take are for the log.
+   */
+  #peakLevel = 0;
+  #peakSample = 0;
+  #sumSquares = 0;
+  #samples = 0;
   #openedAt: number | null = null;
   /** Any inbound frame — message or pong. The liveness clock. */
   #lastInboundAt = 0;
@@ -276,16 +289,10 @@ class SttTurnImpl implements SttTurn {
 
     // `pipeline.rs:198-209` — 10 s, disarmed by the first transcript. It exists
     // because "macOS may return silence instead of an error" when microphone
-    // permission is denied, which is otherwise indistinguishable from a user
-    // who simply has not started talking.
+    // permission is denied. That silence is digital zeros, which the level of
+    // the audio tells apart from a user who has not started talking yet.
     this.#arm('noSpeech', deps.timeouts.noSpeechMs, () => {
-      this.#fail(
-        appError(
-          'stt_no_speech',
-          `No speech reached the xAI speech service in ${String(Math.round(deps.timeouts.noSpeechMs / 1000))} seconds.`,
-          'Check that the right input device is selected and not muted, and that Grok Dictate has Microphone access in System Settings → Privacy & Security → Microphone.',
-        ),
-      );
+      this.#onNoSpeechTimeout();
     });
 
     void this.#begin();
@@ -295,6 +302,7 @@ class SttTurnImpl implements SttTurn {
 
   sendPcm(pcm: Uint8Array): void {
     if (this.#terminal) return;
+    this.#measure(pcm);
 
     if (!this.#ready) {
       // Bounded exactly as `pipeline.rs:145` bounds it (`BACKLOG_MAX_CHUNKS`):
@@ -350,6 +358,54 @@ class SttTurnImpl implements SttTurn {
     this.#backlog = [];
     this.#log.debug('turn aborted', { sessionId: this.#options.sessionId });
     this.#closeSocket();
+  }
+
+  /* ---------------- no-speech watchdog ---------------- */
+
+  /** Per chunk, so the loudest chunk matches the machine's `LEVEL` peak. */
+  #measure(pcm: Uint8Array): void {
+    const { peak, rms } = pcmPeakRms(pcm);
+    const samples = Math.floor(pcm.byteLength / BYTES_PER_SAMPLE);
+    if (rms > this.#peakLevel) this.#peakLevel = rms;
+    if (peak > this.#peakSample) this.#peakSample = peak;
+    this.#sumSquares += rms * rms * samples;
+    this.#samples += samples;
+  }
+
+  /** Counts only. Rounded so a log line stays readable. */
+  #levelFields(): Record<string, number> {
+    const round = (value: number): number => Number(value.toFixed(4));
+    return {
+      peakLevel: round(this.#peakLevel),
+      peak: round(this.#peakSample),
+      rms: round(this.#samples === 0 ? 0 : Math.sqrt(this.#sumSquares / this.#samples)),
+      capturedSec: Number((this.#samples / SAMPLE_RATE_HZ).toFixed(2)),
+    };
+  }
+
+  /**
+   * No transcript yet, `noSpeechMs` into the turn. Fatal only when the
+   * microphone has delivered silence, the dead-microphone case the watchdog
+   * exists for. With sound on the line the server is still deciding, or the
+   * user has not started yet, and ending the turn there threw away real
+   * hands-free dictations (docs/analysis-2026-11-27/02, F2). A dead link is
+   * still caught by the liveness check, and an unanswered end of turn by the
+   * finish timeout.
+   */
+  #onNoSpeechTimeout(): void {
+    const fields = { sessionId: this.#options.sessionId, ...this.#levelFields() };
+    if (this.#peakLevel >= SILENT_PEAK) {
+      this.#log.info('no transcript yet, but the microphone has sound; keeping the turn', fields);
+      return;
+    }
+    this.#log.warn('no transcript and the microphone sent no sound', fields);
+    this.#fail(
+      appError(
+        'stt_no_speech',
+        `The microphone sent no sound for ${String(Math.round(this.#deps.timeouts.noSpeechMs / 1000))} seconds.`,
+        'Check that the right input device is selected and not muted, and that Grok Dictate has Microphone access in System Settings → Privacy & Security → Microphone.',
+      ),
+    );
   }
 
   /* ---------------- connect ---------------- */

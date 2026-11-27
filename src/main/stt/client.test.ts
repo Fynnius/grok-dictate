@@ -644,6 +644,50 @@ describe('the no-speech watchdog (pipeline.rs:198-209)', () => {
     expect(handlers.errors[0]?.hint).toContain('Microphone');
   });
 
+  it('fires on digital silence, and logs the level as numbers', async () => {
+    // A denied grant or a wedged Bluetooth input delivers exact zeros.
+    const { turn, handlers } = start({}, { timeouts: { noSpeechMs: 150 } });
+    await waitFor(() => handlers.ready > 0);
+    turn.sendPcm(pcm(0));
+    turn.sendPcm(pcm(0));
+    await waitFor(() => handlers.errors.length === 1, 3000);
+
+    expect(handlers.errors[0]?.code).toBe('stt_no_speech');
+    expect(handlers.errors[0]?.message).toContain('no sound');
+    const warning = records.find((r) => r.msg.includes('microphone sent no sound'));
+    expect(warning?.fields).toMatchObject({ peakLevel: 0, peak: 0, rms: 0, capturedSec: 0.2 });
+  });
+
+  it('keeps a turn whose microphone has sound (F2: 7 of ~100 real dictations died here)', async () => {
+    // A hands-free user who pauses before speaking, or speaks softly, can wait
+    // ten seconds for a first partial. Killing that turn threw the take away.
+    const { turn, handlers } = start({}, { timeouts: { noSpeechMs: 120 } });
+    await waitFor(() => handlers.ready > 0);
+    turn.sendPcm(pcm(0));
+    turn.sendPcm(pcm(1)); // ~-42 dBFS room tone: well above the silent floor
+    await waitFor(() => records.some((r) => r.msg.includes('keeping the turn')), 3000);
+
+    expect(handlers.errors).toHaveLength(0);
+    server.partial({ text: 'endlich', speechFinal: true, language: 'de' });
+    await waitFor(() => handlers.finals.length === 1);
+    turn.finish();
+    await waitFor(() => server.text.length > 0);
+    server.done(1);
+    await waitFor(() => handlers.dones.length === 1);
+    expect(handlers.errors).toHaveLength(0);
+  });
+
+  it('counts audio buffered before the session exists', async () => {
+    // The level is measured on the way in, not on the way out: a slow
+    // handshake must not make a live microphone look silent.
+    server.autoCreate = false;
+    const { turn, handlers } = start({}, { timeouts: { noSpeechMs: 150 } });
+    await server.waitForConnections(1);
+    turn.sendPcm(pcm(1));
+    await waitFor(() => records.some((r) => r.msg.includes('keeping the turn')), 3000);
+    expect(handlers.errors).toHaveLength(0);
+  });
+
   it('is disarmed by the first real transcript, not by an empty one', async () => {
     const { handlers } = start({}, { timeouts: { noSpeechMs: 250 } });
     await waitFor(() => handlers.ready > 0);
