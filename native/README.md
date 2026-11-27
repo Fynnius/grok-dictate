@@ -121,15 +121,15 @@ rather than from a list of the ones somebody tested.
 What replaced all five is one user-visible setting, **Insert text by**, which
 travels to the helper on the `insert` frame as `route`.
 
-| Variable                            | Default | Meaning                                     |
-| ----------------------------------- | ------- | ------------------------------------------- |
-| `GROK_DICTATE_MODIFIER_SETTLE_MS`   | `500`   | wait for held modifiers before inserting    |
-| `GROK_DICTATE_SECURE_INPUT_POLL_MS` | `1000`  | Secure Input and frontmost poll interval    |
-| `GROK_DICTATE_TAP_WATCHDOG_MS`      | `5000`  | how often to check the tap is still enabled |
-| `GROK_DICTATE_AX_VERIFY`            | **on**  | read the caret back to confirm an AX write  |
-| `GROK_DICTATE_HELPER_DRY_RUN`       | off     | run the ladder but never insert anything    |
-| `GROK_DICTATE_HELPER_NO_TAP`        | off     | do not install the event tap                |
-| `GROK_DICTATE_HELPER_PROMPT`        | off     | show the macOS Accessibility prompt         |
+| Variable                            | Default | Meaning                                                                       |
+| ----------------------------------- | ------- | ----------------------------------------------------------------------------- |
+| `GROK_DICTATE_MODIFIER_SETTLE_MS`   | `500`   | wait for held modifiers before inserting                                      |
+| `GROK_DICTATE_SECURE_INPUT_POLL_MS` | `1000`  | Secure Input and frontmost poll interval                                      |
+| `GROK_DICTATE_TAP_WATCHDOG_MS`      | `5000`  | how often to check the tap is still enabled                                   |
+| `GROK_DICTATE_AX_VERIFY`            | **on**  | read the caret back to confirm an AX write                                    |
+| `GROK_DICTATE_HELPER_DRY_RUN`       | off     | run the ladder but never insert anything, and never mute or unmute the output |
+| `GROK_DICTATE_HELPER_NO_TAP`        | off     | do not install the event tap                                                  |
+| `GROK_DICTATE_HELPER_PROMPT`        | off     | show the macOS Accessibility prompt                                           |
 
 The last three exist so `src/main/native/helper-binary.test.ts` can spawn this
 binary for real without typing into the developer's screen or raising a TCC
