@@ -80,9 +80,9 @@ export const NO_SPEECH_TIMEOUT_MS = 10_000;
  * came up, delivers exact digital silence (0.0); an open microphone in a quiet
  * room reports room tone well above this. −54 dBFS sits between them.
  *
- * The same value and the same measure as `SILENT_PEAK` in
- * `src/main/state/machine.ts`, which picks the no-speech copy from the
- * `LEVEL` events — the RMS the capture helper computes for each chunk.
+ * `src/main/state/machine.ts` uses the same constant to pick the no-speech
+ * copy from the `LEVEL` events — the RMS the capture helper computes for each
+ * chunk.
  */
 export const SILENT_PEAK = 0.002;
 

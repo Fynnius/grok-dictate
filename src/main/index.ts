@@ -373,7 +373,11 @@ function main(): void {
    * pill.
    */
   supervisor.onExit((info) => {
-    if (info.willRestart) return;
+    if (info.willRestart) {
+      // A hold in progress would never hear its release from the old helper.
+      orchestrator.helperRestarting();
+      return;
+    }
     if (isQuitting) return;
     orchestrator.reportError(
       'helper_unavailable',

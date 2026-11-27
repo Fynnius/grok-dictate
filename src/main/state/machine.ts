@@ -26,6 +26,7 @@ import type {
 import type { AppError } from '@shared/result.js';
 import type { LogLevel } from '@shared/logger.js';
 import { stitchSegments } from '@shared/stitch.js';
+import { SILENT_PEAK } from '@shared/constants.js';
 
 /* ------------------------------------------------------------------ *
  * Events in
@@ -934,9 +935,9 @@ function toIdleWithError(ctx: SessionContext, error: AppError): Step {
   );
 }
 
-/**
- * Below this peak RMS, nothing reached the microphone that could have been
- * speech. A muted or permission-denied device reports exact digital silence
+/*
+ * `SILENT_PEAK` (from `@shared/constants`): below this peak RMS, nothing
+ * reached the microphone that could have been speech. A muted or permission-denied device reports exact digital silence
  * (0.0); an open microphone in a quiet room still reports room tone well above
  * this, even with Chromium's noise suppression on. −54 dBFS sits between them.
  *
@@ -944,8 +945,10 @@ function toIdleWithError(ctx: SessionContext, error: AppError): Step {
  * the input "running" and feeds it zeros (2026-11-12, AirPods Pro — see
  * `native/Sources/CaptureCore/InputRouting.swift`). That was the common case
  * behind this message, and the old hint sent the user to Privacy & Security.
+ *
+ * It is shared because the STT client's no-speech watchdog uses the same
+ * threshold.
  */
-const SILENT_PEAK = 0.002;
 
 /**
  * Why a turn produced no words — the one piece of this the user cannot work out
