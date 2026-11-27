@@ -77,6 +77,16 @@ function isAllowedExternalUrl(url: string): boolean {
 }
 
 function main(): void {
+  // One instance per user. Each instance spawns its own helper and event tap,
+  // so a second copy (`open -n`, a build next to the installed app) turned one
+  // Fn press into two sessions and two inserts, and both wrote the same
+  // history (03 #6). The lock is keyed on the user data directory.
+  if (!app.requestSingleInstanceLock()) {
+    log.info('Grok Dictate is already running; quitting this copy');
+    app.quit();
+    return;
+  }
+
   // Chromium in this window is not Safari; hybrid/QR is the only in-app
   // passkey transport that does not need Apple Associated Domains.
   if (process.platform === 'darwin') {
@@ -124,6 +134,13 @@ function main(): void {
     },
   });
   const panels = new PanelWindows(log);
+  // Launching the app again is the user looking for it; a menu-bar app has no
+  // window to bring forward, so show Settings.
+  app.on('second-instance', () => {
+    void panels.open('settings').catch((cause: unknown) => {
+      log.error('could not open a panel', { window: 'settings', err: cause });
+    });
+  });
   const signIn = new SignInWindow(log);
   const grokCom = new GrokComSession(electronGrokComCookieStore(), log);
   const grokComSignIn = new GrokComSignInWindow(grokCom, log);
