@@ -25,6 +25,10 @@ Dictating with AirPods connected works again, the app stops costing CPU while it
 - The "microphone sent no sound" hint only mentions a Bluetooth headset when one was recording, and errors name the service actually used (grok.com or the xAI API).
 - A write to a helper or capture process that is exiting no longer raises an error dialog, and one that crashes right after starting is reported instead of restarting for ever.
 
+### Added
+
+- **Settings → Boost a quiet microphone**, on by default. Native capture sends the raw built-in microphone, about 10–15 dB quieter than a browser's auto-gained stream, and grok.com's voice gate is tuned for the browser — so soft words were the first the server skipped. An automatic gain now raises speech towards a normal level before it is sent (at most +20 dB, never clipping, never chasing room tone) and carries its level from one take to the next. Only what goes to the server changes: saved recordings, the level bars and the silence checks keep the raw signal. `scripts/probe-stt.ts --mic-boost` replays a saved take with it for comparison.
+
 ### Changed
 
 - **Escape asks twice during a hands-free take.** The first press shows "Press Esc again to cancel"; a second within 1.5 s cancels. Escape is taken system-wide while dictating, so one stray press in another app used to throw away a long take. A hold and the processing moment after a take still cancel on one press, and the pill's ✕ stays immediate.

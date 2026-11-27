@@ -471,6 +471,17 @@ export function SettingsView(): React.JSX.Element {
           ) : null}
           <div className="card-row">
             <span className="row-label">
+              Boost a quiet microphone
+              <InfoTip text="Raises quiet speech towards a normal level before it is sent for transcription, the way a browser’s auto-gain does. The speech service can skip words it hears as too quiet. Your saved recordings stay as they were captured." />
+            </span>
+            <Switch
+              checked={config.micBoost}
+              onChange={(next) => save({ micBoost: next })}
+              ariaLabel="Boost a quiet microphone before transcription"
+            />
+          </div>
+          <div className="card-row">
+            <span className="row-label">
               Use the Mac’s microphone with Bluetooth headphones
               <InfoTip text="When AirPods or another Bluetooth headset is your input, record from the Mac’s built-in microphone instead. Using a headset’s microphone switches it into call mode: music drops to phone quality, the first second of speech is lost, and macOS sometimes leaves it sending pure silence until you reconnect it. Your headphones keep playing as usual. Ignored when the lid is closed or the Mac has no built-in microphone." />
             </span>

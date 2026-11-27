@@ -348,6 +348,7 @@ export class Orchestrator {
             keyterms: cfg.keyterms,
             useFinalize: cfg.useFinalize,
             model: resolveTurnSttModel(cfg),
+            micBoost: cfg.micBoost,
           },
           {
             onReady: () => {

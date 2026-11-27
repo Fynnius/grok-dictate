@@ -294,6 +294,11 @@ export interface SttTurnOptions {
    * `sttModel` via `resolveTurnSttModel`.
    */
   readonly model?: SttModel;
+  /**
+   * Boost a quiet microphone before it goes on the wire (`src/shared/mic-boost.ts`,
+   * `AppConfig.micBoost`). Missing → off, so tests and the probe send raw PCM.
+   */
+  readonly micBoost?: boolean;
 }
 
 export interface SttHandlers {

@@ -67,6 +67,7 @@ import {
   STT_CONNECT_TIMEOUT_MS,
   STT_READY_TIMEOUT_MS,
 } from '@shared/constants.js';
+import { MicBoost } from '@shared/mic-boost.js';
 import { backoffDelayMs } from '@shared/backoff.js';
 import type { Logger } from '@shared/logger.js';
 import { appError, type AppError } from '@shared/result.js';
@@ -241,6 +242,7 @@ export class XaiSttClient implements SttClientPort {
   constructor(options: SttClientOptions) {
     this.#options = {
       ...options,
+      micBoostGain: { db: new MicBoost().gainDb },
       apiBase: options.apiBase ?? STT_API_BASE,
       now: options.now ?? Date.now,
       random: options.random ?? Math.random,
@@ -266,6 +268,13 @@ interface TurnDeps {
   readonly now: () => number;
   readonly random: () => number;
   readonly timeouts: SttTimeouts;
+  /**
+   * Where the mic boost left off, carried from one turn to the next: a
+   * microphone's level barely changes between takes, and starting each take
+   * from scratch would leave its first words quiet. Shared by every turn of
+   * this client; turns never overlap.
+   */
+  readonly micBoostGain: { db: number };
 }
 
 /**
@@ -330,6 +339,8 @@ class SttTurnImpl implements SttTurn {
   #sumSquares = 0;
   #samples = 0;
   #openedAt: number | null = null;
+  /** `null` when the turn sends raw PCM. Applied after `#measure`, so levels stay raw. */
+  readonly #boost: MicBoost | null;
   /** Any inbound frame — message or pong. The liveness clock. */
   #lastInboundAt = 0;
   #livenessTimer: NodeJS.Timeout | null = null;
@@ -342,6 +353,7 @@ class SttTurnImpl implements SttTurn {
     this.#log = deps.logger.child('stt');
     this.#startedAt = deps.now();
     this.#livenessTimeoutMs = deps.timeouts.livenessMs;
+    this.#boost = options.micBoost === true ? new MicBoost(deps.micBoostGain.db) : null;
     this.#service = isGrokComSttModel(resolveWireSttModel(options.model ?? DEFAULT_STT_MODEL))
       ? GROK_COM_SERVICE
       : XAI_API_SERVICE;
@@ -359,9 +371,14 @@ class SttTurnImpl implements SttTurn {
 
   /* ---------------- SttTurn ---------------- */
 
-  sendPcm(pcm: Uint8Array): void {
+  sendPcm(raw: Uint8Array): void {
     if (this.#terminal) return;
-    this.#measure(pcm);
+    this.#measure(raw);
+    let pcm = raw;
+    if (this.#boost !== null) {
+      pcm = this.#boost.process(raw);
+      this.#deps.micBoostGain.db = this.#boost.gainDb;
+    }
 
     if (!this.#ready) {
       // Bounded exactly as `pipeline.rs:145` bounds it (`BACKLOG_MAX_CHUNKS`):
@@ -978,6 +995,7 @@ class SttTurnImpl implements SttTurn {
       // covers, which the state machine drops on a successful turn (F5).
       uncoveredInterimWords: this.#interimWords,
       sentSec: Number((this.#bytesSent / BYTES_PER_SECOND).toFixed(2)),
+      ...(this.#boost === null ? {} : { micBoostDb: Number(this.#boost.gainDb.toFixed(1)) }),
       language: this.#detectedLanguage,
       wallMs: this.#deps.now() - this.#startedAt,
     });

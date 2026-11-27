@@ -35,6 +35,7 @@
  *   npx tsx scripts/probe-stt.ts $BASE --label b-vad008 --vad-threshold 0.08
  *   npx tsx scripts/probe-stt.ts $BASE --label c-vad0   --vad-threshold 0
  *   npx tsx scripts/probe-stt.ts $BASE --label d-gain12 --gain-db 12
+ *   npx tsx scripts/probe-stt.ts $BASE --label f-boost  --mic-boost   # what the app sends now
  *   npx tsx scripts/probe-stt.ts $BASE --label e-ep5000 --endpointing 5000
  *
  *   --transport api|grok-com  `api` (default): wss://api.x.ai, bearer auth.
@@ -43,6 +44,9 @@
  *   --vad-threshold <0..1>    sent as `vad_threshold`; 0 disables the gate.
  *   --gain-db <dB>            amplify the PCM before sending (clipped samples
  *                             are counted in the header).
+ *   --mic-boost               apply the app's automatic gain (`src/shared/mic-boost.ts`,
+ *                             Settings → Boost a quiet microphone), chunk by chunk
+ *                             as a live turn does, starting from its initial gain.
  *   --realtime / --fast       100 ms per 100 ms chunk (default) / one burst.
  *
  * grok.com auth: the app keeps its grok.com session in an Electron cookie
@@ -70,6 +74,7 @@ import {
   STT_WS_PATH,
 } from '../src/shared/constants.js';
 import { envString } from '../src/shared/env.js';
+import { MicBoost } from '../src/shared/mic-boost.js';
 import { redactString } from '../src/shared/redact.js';
 import { chunkPcm, parseWav, trimTrailingSilence } from '../src/shared/wav.js';
 
@@ -95,6 +100,7 @@ interface Options {
   transport: 'api' | 'grok-com';
   vadThreshold: number | null; // null = the transport's default
   gainDb: number;
+  micBoost: boolean;
 }
 
 function parseArgs(argv: string[]): Options {
@@ -116,6 +122,7 @@ function parseArgs(argv: string[]): Options {
     transport: 'api',
     vadThreshold: null,
     gainDb: 0,
+    micBoost: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -172,6 +179,9 @@ function parseArgs(argv: string[]): Options {
         break;
       case '--gain-db':
         options.gainDb = finiteNumber(arg, next());
+        break;
+      case '--mic-boost':
+        options.micBoost = true;
         break;
       case '--no-trim':
         options.trimSilence = false;
@@ -361,6 +371,12 @@ async function main(): Promise<void> {
   // Plan step 2 (d): does a louder signal recover words the VAD gate drops?
   const gain = options.gainDb === 0 ? null : applyGain(pcm, options.gainDb);
   if (gain !== null) pcm = gain.pcm;
+  let boostDb: number | null = null;
+  if (options.micBoost) {
+    const boost = new MicBoost();
+    pcm = Buffer.concat(chunkPcm(pcm, CHUNK_BYTES).map((chunk) => boost.process(chunk)));
+    boostDb = boost.gainDb;
+  }
   if (options.loops > 1) pcm = Buffer.concat(new Array<Buffer>(options.loops).fill(pcm));
 
   const chunks = chunkPcm(pcm, CHUNK_BYTES);
@@ -383,6 +399,7 @@ async function main(): Promise<void> {
   if (gain !== null) {
     console.log(`# gain: ${String(options.gainDb)} dB, ${String(gain.clipped)} samples clipped`);
   }
+  if (boostDb !== null) console.log(`# mic boost: settled at ${boostDb.toFixed(1)} dB`);
   console.log(
     `# end-of-turn: ${options.end}; pacing: ${options.realtime ? 'realtime' : 'as fast as possible'}`,
   );

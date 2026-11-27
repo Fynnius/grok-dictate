@@ -278,6 +278,19 @@ export const AppConfigSchema = z.object({
   micProcessing: z.boolean().default(false),
 
   /**
+   * Raise a quiet microphone towards normal speech level before it is sent to
+   * the speech server, the way Chromium's auto-gain does for a browser
+   * (`src/shared/mic-boost.ts`). Only the bytes on the wire change: the saved
+   * recording, the level bars and the silence checks keep the raw signal.
+   *
+   * Native capture sends the raw built-in microphone, which in the analysed
+   * takes sat 10–15 dB below an auto-gained stream, while grok.com's voice
+   * gate is tuned for the browser's (docs/analysis-2026-11-27, F3). A setting
+   * because it changes what the recogniser hears. Default on.
+   */
+  micBoost: z.boolean().default(true),
+
+  /**
    * When the system default input is a Bluetooth headset, record from the
    * Mac's built-in microphone instead — unless the lid is closed or there is
    * no built-in microphone. The headset stays in high-quality playback mode.

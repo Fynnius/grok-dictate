@@ -263,6 +263,27 @@ describe('connect-time PCM buffering', () => {
     expect(server.binary.every((b) => b.byteLength === CHUNK_BYTES)).toBe(true);
   });
 
+  it('boosts a quiet microphone on the wire when asked, and sends it raw otherwise', async () => {
+    const level = (chunk: Uint8Array): number =>
+      Math.abs(new DataView(chunk.buffer, chunk.byteOffset).getInt16(CHUNK_BYTES - 2, true));
+
+    const raw = start();
+    await waitFor(() => raw.handlers.ready > 0);
+    raw.turn.sendPcm(pcm(1));
+    await waitFor(() => server.binary.length === 1);
+    const rawChunk = server.binary[0];
+    expect(new Uint8Array(rawChunk ?? [])).toEqual(pcm(1));
+
+    const boosted = start({ sessionId: 'session-2', micBoost: true });
+    await waitFor(() => boosted.handlers.ready > 0);
+    boosted.turn.sendPcm(pcm(1));
+    await waitFor(() => server.binary.length === 2);
+    const boostedChunk = server.binary[1];
+    expect(boostedChunk?.byteLength).toBe(CHUNK_BYTES);
+    // 0x0101 is about −42 dBFS; the boost starts at +10 dB and rises from there.
+    expect(level(boostedChunk ?? new Uint8Array())).toBeGreaterThan(level(rawChunk ?? pcm(0)) * 2);
+  });
+
   it('sends the backlog before the end-of-turn, even for a hold shorter than the handshake', async () => {
     server.autoCreate = false;
     const { turn, handlers } = start();

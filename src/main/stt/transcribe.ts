@@ -20,6 +20,8 @@ export interface TranscribePcmOptions {
   readonly useFinalize: boolean;
   readonly model?: SttModel;
   readonly repairSeams: boolean;
+  /** As on a live turn, so a Retry hears what the live take would have. */
+  readonly micBoost?: boolean;
 }
 
 export interface TranscribePcmResult {
@@ -45,6 +47,7 @@ export function transcribePcm(
         keyterms: options.keyterms,
         useFinalize: options.useFinalize,
         ...(options.model === undefined ? {} : { model: options.model }),
+        ...(options.micBoost === undefined ? {} : { micBoost: options.micBoost }),
       },
       {
         onReady: () => undefined,

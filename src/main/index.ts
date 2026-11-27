@@ -547,6 +547,7 @@ function main(): void {
               useFinalize: cfg.useFinalize,
               model: resolveTurnSttModel(cfg),
               repairSeams: cfg.repairSeams,
+              micBoost: cfg.micBoost,
             });
             if (!result.ok) {
               await history.update(id, { transcribeError: result.error.message });
