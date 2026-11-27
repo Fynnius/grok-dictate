@@ -20,6 +20,7 @@
  * whole application, no module singletons, no synthetic IPC events.
  */
 
+import { accessSync, constants } from 'node:fs';
 import { app, globalShortcut, ipcMain, powerMonitor, safeStorage, shell } from 'electron';
 import {
   INVOKE_CHANNEL,
@@ -37,6 +38,7 @@ import { STATS_ROW_CAP, aggregateStats } from '@shared/stats.js';
 import { envString, systemLanguageSubtag } from '@shared/env.js';
 import { parseWav } from '@shared/wav.js';
 import { createAudioSource } from './audio/index.js';
+import { currentCaptureLookupEnvironment, resolveCaptureBinary } from './audio/capture-binary.js';
 import { createAuthProvider } from './auth/index.js';
 import { ChromePasskeySignIn } from './auth/chrome-passkey.js';
 import { GrokComSession, electronGrokComCookieStore } from './auth/grok-com.js';
@@ -71,6 +73,22 @@ addLogSink(consoleSink((line) => process.stdout.write(`${line}\n`)));
  */
 setLogLevel(app.isPackaged ? 'info' : 'debug');
 const log = createLogger('app');
+
+/**
+ * Whether `createAudioSource` picked the native capture binary: the same
+ * lookup and executable check it makes. Settings asks, to hide a switch that
+ * only the Chromium fallback reads.
+ */
+function nativeCaptureInUse(): boolean {
+  const lookup = resolveCaptureBinary(currentCaptureLookupEnvironment());
+  if (!lookup.found) return false;
+  try {
+    accessSync(lookup.path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function isAllowedExternalUrl(url: string): boolean {
   return url.startsWith('https://console.x.ai/') || url.startsWith('https://docs.x.ai/');
@@ -207,6 +225,7 @@ function main(): void {
     micProcessing: () => config.get().micProcessing,
     preferBuiltInMic: () => config.get().preferBuiltInMic,
   });
+  const nativeCapture = nativeCaptureInUse();
   const stt = createSttClient(log, auth, grokCom);
   const preview = createHudPreview(hud);
   let signedIn = false;
@@ -592,6 +611,8 @@ function main(): void {
             status: await auth.renewCliNow(),
             binaryFound: cliLogin.available,
           };
+        case 'get-capture-mode':
+          return { type: 'capture-mode', native: nativeCapture };
         case 'open-external': {
           if (!isAllowedExternalUrl(request.url)) {
             return {
