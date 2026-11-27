@@ -91,6 +91,36 @@ const RATE_LIMIT_MAX_MS = 8_000;
 const RATE_LIMIT_MAX_RETRIES = 3;
 
 /**
+ * Connect-phase network errors (docs/analysis-2026-11-27/03, #5).
+ *
+ * The first press after opening the lid typically lands while Wi-Fi is still
+ * associating: DNS fails (`ENOTFOUND`, `EAI_AGAIN`) or there is no route yet
+ * (`ENETUNREACH`, `EHOSTUNREACH`) about 50 ms after Fn, and the turn used to
+ * end right there while the user kept talking. Before `transcript.created`
+ * nothing has reached the server and the backlog keeps buffering, so a retry
+ * loses no audio. These codes are retried for up to `connectRetryMs`: 5 s is
+ * long enough for a network that is coming back, and short enough that a Mac
+ * that really is offline is told so while the user is still looking. Then the
+ * error surfaces exactly as before, and the state machine salvages the
+ * captured audio for Retry.
+ *
+ * Full jitter from `src/shared/backoff.ts`, with a floor so an instant DNS
+ * failure cannot spin the loop.
+ */
+const RETRYABLE_NETWORK_CODES: readonly string[] = [
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ECONNREFUSED',
+  'ECONNRESET',
+];
+const CONNECT_RETRY_BUDGET_MS = 5_000;
+const NETWORK_RETRY_BASE_MS = 250;
+const NETWORK_RETRY_MAX_MS = 1_000;
+const NETWORK_RETRY_MIN_MS = 100;
+
+/**
  * grok.com's Cloudflare edge 401s `grok-dictate/0.1`. Chromium/Electron-like
  * is what composer dictate sends.
  */
@@ -184,6 +214,8 @@ export interface SttTimeouts {
   readonly livenessMs: number;
   /** The same, tightened once the turn has ended. */
   readonly finishLivenessMs: number;
+  /** How long connect-phase network errors are retried before they are reported. */
+  readonly connectRetryMs: number;
 }
 
 export const DEFAULT_TIMEOUTS: SttTimeouts = {
@@ -193,6 +225,7 @@ export const DEFAULT_TIMEOUTS: SttTimeouts = {
   finishMs: FINISH_TIMEOUT_MS,
   livenessMs: LIVENESS_TIMEOUT_MS,
   finishLivenessMs: FINISH_LIVENESS_TIMEOUT_MS,
+  connectRetryMs: CONNECT_RETRY_BUDGET_MS,
 };
 
 export interface SttClientOptions {
@@ -265,6 +298,11 @@ class SttTurnImpl implements SttTurn {
   #doneEmitted = false;
   #detectedLanguage: string | null = null;
   #attempt = 0;
+  /** Kept so a connect-phase network retry can reconnect without asking again. */
+  #auth: SttConnectAuth | null = null;
+  #networkRetries = 0;
+  /** When this turn's first connect-phase network error arrived. */
+  #networkFailedAt: number | null = null;
   /** Captured audio sent. The end-of-turn padding is counted apart from it. */
   #bytesSent = 0;
   #paddingBytesSent = 0;
@@ -339,6 +377,13 @@ class SttTurnImpl implements SttTurn {
     // Guard against a server that never produces a terminal frame — which is
     // exactly what `finalize` does (spike 2).
     this.#arm('finish', this.#deps.timeouts.finishMs, () => {
+      if (!this.#ready) {
+        // Still connecting, or still retrying a network error: nothing was
+        // transcribed because nothing reached the server. Say that, rather
+        // than ending the turn as if the user had said nothing.
+        this.#failUnreachable(null);
+        return;
+      }
       this.#log.warn('no transcript.done within the finish timeout; ending the turn anyway', {
         timeoutMs: this.#deps.timeouts.finishMs,
         useFinalize: this.#options.useFinalize,
@@ -448,6 +493,7 @@ class SttTurnImpl implements SttTurn {
 
   #connect(auth: SttConnectAuth): void {
     if (this.#terminal) return;
+    this.#auth = auth;
 
     const url = buildSttUrl(sttUrlOptions(this.#deps.apiBase, this.#options));
 
@@ -969,15 +1015,10 @@ class SttTurnImpl implements SttTurn {
       );
       return;
     }
-    if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|ECONNRESET|EHOSTUNREACH/i.test(message)) {
-      this.#fail(
-        appError(
-          'stt_connect',
-          'Grok Dictate could not reach the xAI speech service.',
-          'Check your network connection and try again — nothing was typed.',
-          error,
-        ),
-      );
+    const code = networkErrorCode(error);
+    if (code !== null) {
+      if (!this.#ready && this.#retryAfterNetworkError(code)) return;
+      this.#failUnreachable(error);
       return;
     }
     this.#fail(
@@ -986,6 +1027,54 @@ class SttTurnImpl implements SttTurn {
         'The connection to the xAI speech service failed.',
         'Try again. If it keeps happening, check your network connection.',
         error,
+      ),
+    );
+  }
+
+  /**
+   * A connect-phase network error, before the session exists: retry it while
+   * the budget lasts (see `CONNECT_RETRY_BUDGET_MS`). Returns false once the
+   * budget is spent, and the caller reports the error.
+   */
+  #retryAfterNetworkError(code: string): boolean {
+    const auth = this.#auth;
+    if (auth === null) return false;
+    const now = this.#deps.now();
+    this.#networkFailedAt ??= now;
+    const delay = Math.max(
+      NETWORK_RETRY_MIN_MS,
+      backoffDelayMs(this.#networkRetries, {
+        baseMs: NETWORK_RETRY_BASE_MS,
+        maxMs: NETWORK_RETRY_MAX_MS,
+        random: this.#deps.random,
+      }),
+    );
+    if (now - this.#networkFailedAt + delay > this.#deps.timeouts.connectRetryMs) return false;
+
+    this.#networkRetries++;
+    this.#clear('ready');
+    // Detach first, so the close that follows the error is not read as a drop.
+    this.#closeSocket();
+    this.#log.info('network error while connecting; retrying', {
+      sessionId: this.#options.sessionId,
+      code,
+      retry: this.#networkRetries,
+      delayMs: delay,
+      bufferedChunks: this.#backlog.length,
+    });
+    this.#arm('retry', delay, () => {
+      this.#connect(auth);
+    });
+    return true;
+  }
+
+  #failUnreachable(cause: Error | null): void {
+    this.#fail(
+      appError(
+        'stt_connect',
+        'Grok Dictate could not reach the xAI speech service.',
+        'Check your network connection and try again — nothing was typed.',
+        cause ?? undefined,
       ),
     );
   }
@@ -999,6 +1088,7 @@ class SttTurnImpl implements SttTurn {
       sessionId: this.#options.sessionId,
       code: error.code,
       sentSec: Number((this.#bytesSent / BYTES_PER_SECOND).toFixed(2)),
+      ...(this.#networkRetries > 0 ? { networkRetries: this.#networkRetries } : {}),
     });
     this.#closeSocket();
     this.#handlers.onError(error);
@@ -1073,6 +1163,17 @@ function grokComConnectHeaders(cookieHeader: string): Record<string, string> {
     Referer: `${GROK_COM_ORIGIN}/`,
     'User-Agent': GROK_COM_USER_AGENT,
   };
+}
+
+/**
+ * The retryable network code behind a socket error, or null. `ws` re-emits the
+ * request's own error, so `code` is usually set; a reset mid-handshake reads
+ * "socket hang up" and carries `ECONNRESET` only there.
+ */
+function networkErrorCode(error: Error): string | null {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code !== undefined && RETRYABLE_NETWORK_CODES.includes(code)) return code;
+  return RETRYABLE_NETWORK_CODES.find((known) => error.message.includes(known)) ?? null;
 }
 
 /** Whitespace-separated words. A count for the log; the text itself never is. */

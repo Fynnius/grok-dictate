@@ -69,7 +69,8 @@ export class FakeSttServer {
     this.#wss = wss;
   }
 
-  static async start(): Promise<FakeSttServer> {
+  /** `port` 0 picks a free one; a fixed port lets a test bring a server up late. */
+  static async start(port = 0): Promise<FakeSttServer> {
     const http = createServer();
     // Bound late so the closure can see the instance.
     let self: FakeSttServer | null = null;
@@ -111,7 +112,7 @@ export class FakeSttServer {
     });
 
     await new Promise<void>((resolve) => {
-      http.listen(0, '127.0.0.1', resolve);
+      http.listen(port, '127.0.0.1', resolve);
     });
     instance.#port = (http.address() as AddressInfo).port;
     return instance;

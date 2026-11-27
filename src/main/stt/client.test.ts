@@ -14,6 +14,8 @@
  *   - the token never reaches a log.
  */
 
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type {
   AuthPort,
@@ -284,6 +286,71 @@ describe('connect-time PCM buffering', () => {
     expect(server.binary[0]?.[0]).toBe(7);
     expect(server.text[0]).toBe('{"type":"audio.done"}');
     expect(handlers.errors).toHaveLength(0);
+  });
+});
+
+describe('connect-phase network errors (03 #5)', () => {
+  /** A loopback port with nothing listening on it: connects fail ECONNREFUSED. */
+  async function deadPort(): Promise<number> {
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    return port;
+  }
+
+  it('retries while the network comes back, and loses none of the buffered audio', async () => {
+    // The first press after opening the lid: nothing answers yet, the user is
+    // already talking. Before, this ended the turn ~50 ms after Fn.
+    const port = await deadPort();
+    const { turn, handlers } = start({}, { apiBase: `http://127.0.0.1:${String(port)}` });
+    turn.sendPcm(pcm(1));
+    await waitFor(() => records.some((r) => r.msg.includes('retrying')), 3000);
+    turn.sendPcm(pcm(2));
+
+    const late = await FakeSttServer.start(port);
+    try {
+      await waitFor(() => handlers.ready > 0, 5000);
+      turn.sendPcm(pcm(3));
+      await waitFor(() => late.binary.length === 3);
+      expect(late.binary.map((b) => b[0])).toEqual([1, 2, 3]);
+      expect(handlers.errors).toHaveLength(0);
+      const retry = records.find((r) => r.msg.includes('retrying'));
+      expect(retry?.fields).toMatchObject({ code: 'ECONNREFUSED', retry: 1 });
+    } finally {
+      turn.abort();
+      await late.stop();
+    }
+  });
+
+  it('reports the error once the retry budget is spent', async () => {
+    const port = await deadPort();
+    const { handlers } = start(
+      {},
+      { apiBase: `http://127.0.0.1:${String(port)}`, timeouts: { connectRetryMs: 400 } },
+    );
+    await waitFor(() => handlers.errors.length === 1, 3000);
+    expect(handlers.errors[0]?.code).toBe('stt_connect');
+    expect(handlers.errors[0]?.message).toContain('could not reach');
+    expect(records.filter((r) => r.msg.includes('retrying')).length).toBeGreaterThan(0);
+    const failed = records.find((r) => r.msg === 'turn failed');
+    expect(failed?.fields?.['networkRetries']).toBeGreaterThan(0);
+  });
+
+  it('reports a connect that never succeeds by the finish timeout as unreachable, not as silence', async () => {
+    const port = await deadPort();
+    const { turn, handlers } = start(
+      {},
+      {
+        apiBase: `http://127.0.0.1:${String(port)}`,
+        timeouts: { connectRetryMs: 60_000, finishMs: 300 },
+      },
+    );
+    turn.sendPcm(pcm(1));
+    turn.finish();
+    await waitFor(() => handlers.errors.length === 1, 3000);
+    expect(handlers.errors[0]?.code).toBe('stt_connect');
+    expect(handlers.dones).toHaveLength(0);
   });
 });
 
