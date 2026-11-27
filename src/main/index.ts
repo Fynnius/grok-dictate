@@ -20,7 +20,7 @@
  * whole application, no module singletons, no synthetic IPC events.
  */
 
-import { app, globalShortcut, ipcMain, safeStorage, shell } from 'electron';
+import { app, globalShortcut, ipcMain, powerMonitor, safeStorage, shell } from 'electron';
 import {
   INVOKE_CHANNEL,
   RENDERER_TO_MAIN_CHANNEL,
@@ -114,6 +114,7 @@ function main(): void {
     // touches a refresh token — see the header of `auth/renew.ts`.
     renewer: new GrokCliRenewer({ logger: log }),
     autoRenew: () => config.get().autoRenewLogin,
+    transport: () => config.get().sttTransport,
   });
   const cliLogin = new GrokCliLogin({
     logger: log,
@@ -521,10 +522,16 @@ function main(): void {
     await hud.create();
     ui.ready();
     // Before deciding whether to put a sign-in window in front of the user:
-    // a token that expired while the app was closed is the CLI's to renew, and
-    // asking it takes about a second. Awaited so the decision below sees the
-    // outcome rather than racing it.
-    await auth.renewIfExpiringSoon();
+    // a token that expired while the app was closed is the CLI's to renew.
+    // That takes 1–5 s, so it is awaited only when the token has actually
+    // expired and the decision below depends on the outcome. A login that is
+    // merely close to expiry renews in the background; it reports through
+    // `auth.onChange` when it is done.
+    if ((await auth.status()).state === 'expired') {
+      await auth.renewIfExpiringSoon();
+    } else {
+      void auth.renewIfExpiringSoon();
+    }
     const status = await auth.refresh();
     log.info('grok-dictate ready', {
       helper: native.isReady,
@@ -538,6 +545,17 @@ function main(): void {
     // From here the token is kept alive in the background, so a dictation should
     // never meet an expired one.
     auth.startAutoRenew();
+  });
+
+  // Asleep, including dark wake and Power Nap, there is nobody to dictate and
+  // the CLI defers its refresh anyway. `resume` is a full wake.
+  void app.whenReady().then(() => {
+    powerMonitor.on('suspend', () => {
+      auth.pauseAutoRenew();
+    });
+    powerMonitor.on('resume', () => {
+      auth.resumeAutoRenew();
+    });
   });
 
   app.on('window-all-closed', () => {

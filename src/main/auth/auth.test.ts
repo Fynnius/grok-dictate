@@ -20,7 +20,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TOKEN_EXPIRY_MARGIN_MS } from '@shared/constants.js';
 import {
   addLogSink,
@@ -536,6 +536,25 @@ describe('DictateAuth', () => {
       expect(status.source).toBe('api-key');
     });
 
+    it('never spawns while dictation goes through grok.com, which does not read this login', async () => {
+      // A grok.com user's log showed a `grok models` spawn every minute near
+      // expiry, and startup waited ~3 s for one, for a token nothing used.
+      write(authDocument({ expires_at: new Date(Date.now() + 3 * 60_000).toISOString() }));
+      const { renewer, calls } = stubRenewer(() => undefined);
+      await build({ renewer, cli: { path }, transport: () => 'grok-com' }).renewIfExpiringSoon();
+      expect(calls()).toBe(0);
+    });
+
+    it('renewCliNow still runs while dictation goes through grok.com', async () => {
+      write(authDocument({ expires_at: new Date(NOW - 1000).toISOString() }));
+      const { renewer, calls } = stubRenewer(() => {
+        write(authDocument({ expires_at: new Date(NOW + 3 * 60 * 60 * 1000).toISOString() }));
+      });
+      const cli = await build({ renewer, transport: () => 'grok-com' }).renewCliNow();
+      expect(calls()).toBe(1);
+      expect(cli.state).toBe('signed-in');
+    });
+
     it('renewCliNow still runs when auto-renew is off', async () => {
       write(authDocument({ expires_at: new Date(NOW - 1000).toISOString() }));
       const { renewer, calls } = stubRenewer(() => {
@@ -544,6 +563,59 @@ describe('DictateAuth', () => {
       const cli = await build({ renewer, autoRenew: () => false }).renewCliNow();
       expect(calls()).toBe(1);
       expect(cli.state).toBe('signed-in');
+    });
+  });
+
+  describe('the auto-renew timer across sleep', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function timedAuth(): { auth: DictateAuth; checks: () => number } {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+      const auth = new DictateAuth(createLogger('test'), {
+        store: new CredentialStore(join(dir, 'credentials.json'), box(), createLogger('test')),
+        cli: { path, now: () => NOW },
+      });
+      // Only the scheduling is under test here; the check itself is above.
+      const spy = vi.spyOn(auth, 'renewIfExpiringSoon').mockResolvedValue(undefined);
+      return { auth, checks: () => spy.mock.calls.length };
+    }
+
+    it('checks once a minute while awake', () => {
+      const { auth, checks } = timedAuth();
+      auth.startAutoRenew();
+      vi.advanceTimersByTime(3 * 60_000);
+      expect(checks()).toBe(3);
+      auth.stopAutoRenew();
+    });
+
+    it('does not check at all between suspend and resume — dark wake included', () => {
+      const { auth, checks } = timedAuth();
+      auth.startAutoRenew();
+      auth.pauseAutoRenew();
+      vi.advanceTimersByTime(60 * 60_000);
+      expect(checks()).toBe(0);
+      auth.stopAutoRenew();
+    });
+
+    it('checks once shortly after wake, then resumes the minute check', () => {
+      const { auth, checks } = timedAuth();
+      auth.startAutoRenew();
+      auth.pauseAutoRenew();
+      auth.resumeAutoRenew();
+      vi.advanceTimersByTime(15_000);
+      expect(checks()).toBe(1);
+      vi.advanceTimersByTime(45_000);
+      expect(checks()).toBe(2);
+      auth.stopAutoRenew();
+    });
+
+    it('does not start checking on wake if auto-renew was never started', () => {
+      const { auth, checks } = timedAuth();
+      auth.resumeAutoRenew();
+      vi.advanceTimersByTime(5 * 60_000);
+      expect(checks()).toBe(0);
     });
   });
 
