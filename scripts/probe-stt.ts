@@ -389,20 +389,20 @@ async function main(): Promise<void> {
   if (bearer !== null) console.log(`# token expires ${bearer.expiresAt.toISOString()}`);
 
   const headers: Record<string, string> =
-    cookie !== null
+    bearer !== null
       ? {
-          // As the app's grok.com transport sends them (`src/main/stt/client.ts`).
-          Cookie: cookie,
-          Origin: GROK_COM_ORIGIN,
-          Referer: `${GROK_COM_ORIGIN}/`,
-          'User-Agent': GROK_COM_USER_AGENT,
-        }
-      : {
-          Authorization: `Bearer ${bearer?.token ?? ''}`,
+          Authorization: `Bearer ${bearer.token}`,
           // Attribution only; the connection is fully authorised without them
           // (`streaming.rs:49-55`).
           'x-grok-client-identifier': 'grok-dictate-probe',
           'User-Agent': 'grok-dictate-probe/0.1',
+        }
+      : {
+          // As the app's grok.com transport sends them (`src/main/stt/client.ts`).
+          Cookie: cookie ?? '',
+          Origin: GROK_COM_ORIGIN,
+          Referer: `${GROK_COM_ORIGIN}/`,
+          'User-Agent': GROK_COM_USER_AGENT,
         };
   const socket = new WebSocket(url, { headers });
 
