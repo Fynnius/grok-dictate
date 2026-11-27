@@ -28,7 +28,12 @@ import type { CaptureTransport } from './coordinator.js';
 const MAX_PENDING = 16;
 
 export interface CaptureChild {
-  stdin: { write(data: string): boolean; destroyed: boolean; end(): void };
+  stdin: {
+    write(data: string): boolean;
+    destroyed: boolean;
+    end(): void;
+    on(event: 'error', listener: (error: Error) => void): void;
+  };
   stdout: {
     setEncoding(encoding: 'utf8'): void;
     on(event: 'data', listener: (chunk: string) => void): void;
@@ -52,11 +57,26 @@ export interface NativeCaptureTransportOptions {
   readonly restartMaxMs?: number;
   readonly maxConsecutiveRestarts?: number;
   /**
+   * How long a child must stay up before its death no longer counts towards
+   * `maxConsecutiveRestarts`. Defaults to `STABLE_UPTIME_MS`.
+   */
+  readonly stableUptimeMs?: number;
+  /** Injectable clock for the uptime check. */
+  readonly now?: () => number;
+  /**
    * `AppConfig.preferBuiltInMic`, read at every `start` so a settings change
    * takes effect on the next hold. Missing → false (follow the default input).
    */
   readonly preferBuiltInMic?: () => boolean;
 }
+
+/**
+ * A capture process that ran this long was working, so its death starts a
+ * fresh restart curve. The same rule as the helper supervisor: resetting on any
+ * parsed frame let a binary that crashes just after `ready` restart every
+ * ~250 ms for ever without reaching the give-up (04-bugs B8).
+ */
+const STABLE_UPTIME_MS = 30_000;
 
 function defaultSpawn(command: string): CaptureChild {
   return spawn(command, [], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -70,6 +90,8 @@ export class NativeCaptureTransport implements CaptureTransport {
   readonly #backoff: Backoff;
   readonly #maxConsecutiveRestarts: number;
   readonly #preferBuiltInMic: () => boolean;
+  readonly #stableUptimeMs: number;
+  readonly #now: () => number;
 
   #child: CaptureChild | null = null;
   #deliver: ((message: RendererToMain) => void) | null = null;
@@ -91,6 +113,8 @@ export class NativeCaptureTransport implements CaptureTransport {
     });
     this.#maxConsecutiveRestarts = options.maxConsecutiveRestarts ?? 10;
     this.#preferBuiltInMic = options.preferBuiltInMic ?? (() => false);
+    this.#stableUptimeMs = options.stableUptimeMs ?? STABLE_UPTIME_MS;
+    this.#now = options.now ?? Date.now;
   }
 
   attach(deliver: (message: RendererToMain) => void): void {
@@ -181,6 +205,14 @@ export class NativeCaptureTransport implements CaptureTransport {
       return;
     }
     this.#child = child;
+    const startedAt = this.#now();
+
+    // A write to a child that has died but whose `exit` is not processed yet
+    // fails asynchronously with `EPIPE`; unhandled, that is an uncaught
+    // exception in Electron main (04-bugs B7). The `exit` handler restarts.
+    child.stdin.on('error', (error) => {
+      this.#log.warn('could not write to the capture process; it is exiting', { err: error });
+    });
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
@@ -191,7 +223,7 @@ export class NativeCaptureTransport implements CaptureTransport {
       const text = chunk.trimEnd();
       if (text.length === 0) return;
       // `engine start N ms (warm|cold)` is a successful diagnostic, not a fault.
-      if (/engine start \d+ ms/.test(text)) this.#log.info('capture', { text });
+      if (/engine start \d+ ms|take ended:/.test(text)) this.#log.info('capture', { text });
       else this.#log.warn('capture stderr', { text });
     });
 
@@ -220,7 +252,7 @@ export class NativeCaptureTransport implements CaptureTransport {
         }
         this.#log.error('capture process exited unexpectedly', { code, signal });
         this.#onChildGone();
-        this.#scheduleRestart();
+        this.#scheduleRestart(this.#now() - startedAt);
       });
     });
 
@@ -237,9 +269,6 @@ export class NativeCaptureTransport implements CaptureTransport {
       });
       return;
     }
-
-    this.#consecutiveFailures = 0;
-    this.#backoff.reset();
 
     if (parsed.value.type === 'error' && parsed.value.code === 'audio_permission') {
       // Stay up and wait for the next hold. Restarting cannot grant TCC.
@@ -284,11 +313,15 @@ export class NativeCaptureTransport implements CaptureTransport {
     this.#deliver?.({ type: 'capture-drained', sessionId });
   }
 
-  #scheduleRestart(): void {
+  #scheduleRestart(uptimeMs = 0): void {
     if (this.#stopping) return;
     if (this.#permissionDenied) {
       this.#log.warn('not restarting the capture process after a microphone permission error');
       return;
+    }
+    if (uptimeMs >= this.#stableUptimeMs) {
+      this.#consecutiveFailures = 0;
+      this.#backoff.reset();
     }
     this.#consecutiveFailures += 1;
     if (this.#consecutiveFailures > this.#maxConsecutiveRestarts) {

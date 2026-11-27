@@ -44,7 +44,11 @@ class FakeChild implements CaptureChild {
     end: (): void => {
       this.stdin.destroyed = true;
     },
+    on: (_event: 'error', listener: (error: Error) => void): void => {
+      this.#stdinErrors.add(listener);
+    },
   };
+  readonly #stdinErrors = new Set<(error: Error) => void>();
   readonly #stdout = new Set<(chunk: string) => void>();
   readonly #stderr = new Set<(chunk: string) => void>();
   readonly #exit = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
@@ -84,6 +88,14 @@ class FakeChild implements CaptureChild {
 
   emitExit(code: number | null, signal: NodeJS.Signals | null = null): void {
     for (const listener of this.#exit) listener(code, signal);
+  }
+
+  emitStdinError(error: Error): void {
+    for (const listener of this.#stdinErrors) listener(error);
+  }
+
+  get stdinErrorListeners(): number {
+    return this.#stdinErrors.size;
   }
 
   emitError(error: Error): void {
@@ -264,6 +276,76 @@ describe('NativeCaptureTransport', () => {
     coordinator.start('s2', second);
     expect(children.length).toBeGreaterThanOrEqual(2);
     expect(children.at(-1)?.written.join('')).toContain('"sessionId":"s2"');
+  });
+
+  it('survives a write to a child that is exiting', () => {
+    // An EPIPE on stdin with no listener would be an uncaught exception in
+    // Electron main (04-bugs B7).
+    const child = new FakeChild();
+    wire(() => child);
+    expect(child.stdinErrorListeners).toBe(1);
+    expect(() => {
+      child.emitStdinError(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+    }).not.toThrow();
+  });
+
+  it('gives up on a process that crashes right after ready, however chatty', async () => {
+    // A frame used to reset the restart curve, so a binary that crashed just
+    // after `ready` restarted for ever (04-bugs B8).
+    const children: FakeChild[] = [];
+    const transport = new NativeCaptureTransport({
+      command: '/capture',
+      logger: createLogger('test'),
+      spawn: () => {
+        const child = new FakeChild();
+        children.push(child);
+        return child;
+      },
+      restartBaseMs: 1,
+      restartMaxMs: 1,
+      maxConsecutiveRestarts: 2,
+    });
+    transport.attach(() => undefined);
+    transport.start();
+    running.push(transport);
+
+    for (let i = 0; i < 5; i++) {
+      const child = children.at(-1);
+      child?.emitFrame({ type: 'level', sessionId: 's1', level: 0.1 });
+      child?.emitExit(1, null);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    // One initial start plus two restarts, then it gives up.
+    expect(children).toHaveLength(3);
+  });
+
+  it('starts a fresh restart curve after a child that stayed up', async () => {
+    let clock = 0;
+    const children: FakeChild[] = [];
+    const transport = new NativeCaptureTransport({
+      command: '/capture',
+      logger: createLogger('test'),
+      spawn: () => {
+        const child = new FakeChild();
+        children.push(child);
+        return child;
+      },
+      restartBaseMs: 1,
+      restartMaxMs: 1,
+      maxConsecutiveRestarts: 1,
+      stableUptimeMs: 1_000,
+      now: () => clock,
+    });
+    transport.attach(() => undefined);
+    transport.start();
+    running.push(transport);
+
+    for (let i = 0; i < 3; i++) {
+      clock += 5_000;
+      children.at(-1)?.emitExit(1, null);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(children).toHaveLength(4);
   });
 
   it('does not restart-loop on a microphone permission error', async () => {
