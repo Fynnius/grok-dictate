@@ -19,6 +19,9 @@ final class CaptureApp {
 
     init(dryRun: Bool) {
         self.dryRun = dryRun
+        engine.onLiveFailure = { [weak self] error, tail in
+            self?.handleLiveFailure(error, tail: tail)
+        }
     }
 
     func startReadingStdin() {
@@ -180,6 +183,20 @@ final class CaptureApp {
             emit(.level(sessionId: sessionId, level: tail.level))
         }
         emit(.drained(sessionId: sessionId))
+    }
+
+    /// The microphone could not be brought back after a device change. Send
+    /// what was captured, then the error: the app ends the turn through its
+    /// normal error path and keeps the text it already has, rather than
+    /// recording on into a dead device. No `drained` — like a failed start.
+    private func handleLiveFailure(_ error: CaptureEngine.OpenError, tail: PcmChunk?) {
+        guard let sessionId else { return }
+        self.sessionId = nil
+        if let tail {
+            emit(.chunk(sessionId: sessionId, pcm: tail.pcm))
+            emit(.level(sessionId: sessionId, level: tail.level))
+        }
+        emit(.error(sessionId: sessionId, code: error.code, message: error.message, hint: error.hint))
     }
 
     private func emit(_ frame: CaptureFrame) {

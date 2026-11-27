@@ -27,6 +27,10 @@
 /// time and re-checked on every `start`, so plugging AirPods in or out while
 /// idle is picked up by the next hold.
 ///
+/// **Configuration changes.** `GraphRebuildGovernor` decides whether an
+/// `AVAudioEngineConfigurationChange` is worth a rebuild. Rebuilding on every
+/// one is what looped at ~5 Hz with a Bluetooth default input in 0.6.0.
+///
 /// **Orange indicator.** `prepare()` must not light it; `start()` must; `pause()`
 /// must turn it off. If a real Mac ever shows orange while idle, `pause()`
 /// is the first thing to look at — fall back to `stop()` + `prepare()` on
@@ -64,6 +68,24 @@ final class CaptureEngine {
     private let lock = NSLock()
     private var configObserver: NSObjectProtocol?
     private var handlingConfigChange = false
+    private var governor = GraphRebuildGovernor()
+    /// A configuration change is waiting out the governor's settle window.
+    private var lookAgainScheduled = false
+    /// What `captureTarget` returned when the graph was built, whether or not
+    /// the pin then took. Comparing against `pinnedDevice` instead would see
+    /// a failed pin as a change on every look.
+    private var graphTarget: AudioDeviceID?
+    /// The device that target resolved to at build time: the pin, or the
+    /// system default when following it. A new default input is a change even
+    /// when its format happens to match the old one.
+    private var graphDevice: AudioDeviceID?
+    /// The pin state last written to stderr, so the line appears when it
+    /// changes and not on every rebuild.
+    private var loggedPinned = false
+    /// A live take whose microphone could not be brought back after a device
+    /// change. Main thread. Gets the session's partial chunk; the session is
+    /// already released.
+    var onLiveFailure: ((OpenError, PcmChunk?) -> Void)?
     /// The latest `start`'s setting, so idle re-prepares (launch, device
     /// change) build the graph the next hold will want. Starts `true` to
     /// match the app's default; the first `start` corrects it.
@@ -106,8 +128,6 @@ final class CaptureEngine {
         let t0 = CFAbsoluteTimeGetCurrent()
         _ = releaseSession(dropTail: true)
         self.preferBuiltInMic = preferBuiltInMic
-        self.onChunks = onChunks
-        chunker = PcmChunker(chunkBytes: chunkBytes)
 
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .denied, .restricted:
@@ -120,6 +140,31 @@ final class CaptureEngine {
             break
         }
 
+        lock.lock()
+        self.onChunks = onChunks
+        chunker = PcmChunker(chunkBytes: chunkBytes)
+        lock.unlock()
+
+        let reused: Bool
+        do {
+            reused = try openIO(sampleRate: sampleRate)
+        } catch {
+            // No session: a later configuration change must not try to
+            // restart one.
+            lock.lock()
+            self.onChunks = nil
+            lock.unlock()
+            throw error
+        }
+
+        let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+        logStderr("engine start \(ms) ms (\(reused ? "warm" : "cold"))")
+    }
+
+    /// Build or reuse the graph, install the tap and start hardware. Leaves
+    /// the session — callback and chunker — alone, so a restart after a
+    /// device change keeps the partial chunk.
+    private func openIO(sampleRate: Double) throws -> Bool {
         let reused = try ensureGraph(sampleRate: sampleRate)
         guard let engine else {
             throw OpenError(
@@ -134,8 +179,7 @@ final class CaptureEngine {
         }
 
         do {
-            try engine.start()
-            ioRunning = true
+            try startEngine(engine)
         } catch {
             removeTap(from: engine)
             throw OpenError(
@@ -144,9 +188,20 @@ final class CaptureEngine {
                 hint: "Check System Settings → Privacy & Security → Microphone and switch Grok Dictate on."
             )
         }
+        return reused
+    }
 
-        let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
-        logStderr("engine start \(ms) ms (\(reused ? "warm" : "cold"))")
+    private func startEngine(_ engine: AVAudioEngine) throws {
+        var failure: Error?
+        try objcAudio("start") {
+            do {
+                try engine.start()
+            } catch {
+                failure = error
+            }
+        }
+        if let failure { throw failure }
+        ioRunning = true
     }
 
     func stop(dropTail: Bool) -> PcmChunk? {
@@ -171,6 +226,8 @@ final class CaptureEngine {
         self.ioRunning = false
         self.tapInstalled = false
         self.pinnedDevice = nil
+        self.graphTarget = nil
+        self.graphDevice = nil
     }
 
     /// End a live session without tearing the graph down.
@@ -178,6 +235,7 @@ final class CaptureEngine {
     /// Removes the tap so session N cannot leak into N+1, `pause()`s so the
     /// orange indicator goes off and `prepare()` survives, resets the
     /// converter so codec state does not carry across holds.
+    @discardableResult
     private func releaseSession(dropTail: Bool) -> PcmChunk? {
         lock.lock()
         let engine = self.engine
@@ -198,7 +256,7 @@ final class CaptureEngine {
                 removeTap(from: engine)
             }
             if ioRunning {
-                engine.pause()
+                _ = GDCatchException { engine.pause() }
                 ioRunning = false
             }
         }
@@ -208,13 +266,8 @@ final class CaptureEngine {
     /// - Returns: `true` when the existing prepared graph was reused.
     @discardableResult
     private func ensureGraph(sampleRate: Double) throws -> Bool {
-        let target = InputDeviceInfo.captureTarget(preferBuiltInMic: preferBuiltInMic)
-        if let existing = engine,
-            converter != nil,
-            outputFormat?.sampleRate == sampleRate,
-            pinnedDevice == target,
-            hardwareFormatStillValid(existing)
-        {
+        let target = currentTarget()
+        if outputFormat?.sampleRate == sampleRate, graphStillMatches(target: target) {
             // Already prepared and paused. `start()` will resume IO.
             // Calling `prepare()` again is unnecessary and, on a graph that
             // has not yet created its nodes, aborts the process (NSException
@@ -227,6 +280,22 @@ final class CaptureEngine {
         return false
     }
 
+    /// The device to open: the system default, or the built-in microphone
+    /// in its place — unless the governor has the pin suspended.
+    private func currentTarget() -> AudioDeviceID? {
+        let pinAllowed = governor.pinAllowed(now: ProcessInfo.processInfo.systemUptime)
+        return InputDeviceInfo.captureTarget(preferBuiltInMic: preferBuiltInMic && pinAllowed)
+    }
+
+    /// The graph was built for `target`, that still means the same device,
+    /// and the hardware still has the format its converter expects.
+    private func graphStillMatches(target: AudioDeviceID?) -> Bool {
+        guard let engine, converter != nil else { return false }
+        return graphTarget == target
+            && graphDevice == (target ?? InputDeviceInfo.defaultInputDevice())
+            && hardwareFormatStillValid(engine)
+    }
+
     private func rebuildGraph() {
         if let observer = configObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -237,15 +306,19 @@ final class CaptureEngine {
                 removeTap(from: engine)
             }
             if ioRunning || engine.isRunning {
-                engine.stop()
+                _ = GDCatchException { engine.stop() }
             }
         }
         self.engine = nil
+        lock.lock()
         self.converter = nil
+        lock.unlock()
         self.outputFormat = nil
         self.hardwareFormat = nil
         self.ioRunning = false
         self.pinnedDevice = nil
+        self.graphTarget = nil
+        self.graphDevice = nil
     }
 
     private func finishRebuild(sampleRate: Double, device: AudioDeviceID?) throws {
@@ -305,22 +378,40 @@ final class CaptureEngine {
 
         self.outputFormat = outputFormat
         self.hardwareFormat = hardwareFormat
+        lock.lock()
         self.converter = converter
+        lock.unlock()
         self.engine = engine
         self.pinnedDevice = pinned
-        if pinned != nil {
-            logStderr("default input is a Bluetooth headset; capturing from the built-in microphone")
+        self.graphTarget = device
+        self.graphDevice = device ?? InputDeviceInfo.defaultInputDevice()
+        if (pinned != nil) != loggedPinned {
+            loggedPinned = pinned != nil
+            logStderr(
+                loggedPinned
+                    ? "default input is a Bluetooth headset; capturing from the built-in microphone"
+                    : "capturing from the system default input"
+            )
         }
+        governor.didRestart(now: ProcessInfo.processInfo.systemUptime)
         observe(engine)
     }
 
     private func hardwareFormatStillValid(_ engine: AVAudioEngine) -> Bool {
-        let current = engine.inputNode.inputFormat(forBus: 0)
-        guard let cached = hardwareFormat else { return false }
+        guard let cached = hardwareFormat, let current = currentHardwareFormat(engine) else {
+            return false
+        }
         return current.sampleRate > 0
             && current.channelCount > 0
             && current.sampleRate == cached.sampleRate
             && current.channelCount == cached.channelCount
+    }
+
+    /// `nil` if reading it raised: a graph mid-change is not one to keep.
+    private func currentHardwareFormat(_ engine: AVAudioEngine) -> AVAudioFormat? {
+        var format: AVAudioFormat?
+        _ = GDCatchException { format = engine.inputNode.inputFormat(forBus: 0) }
+        return format
     }
 
     private func installTap(on engine: AVAudioEngine) throws {
@@ -371,44 +462,116 @@ final class CaptureEngine {
     }
 
     /// The system has paused the engine (default input changed, AirPods, etc.).
-    /// Rebuild the converter against the new hardware format. A live session
-    /// is restarted so a mid-hold device switch does not sit in silence until
-    /// the no-speech watchdog.
+    /// `GraphRebuildGovernor` decides what that is worth: nothing, a restart
+    /// (IO again on the same graph, or a new graph if the device or format
+    /// changed), or — when restarts loop — giving up. A live session is kept
+    /// going so a mid-hold device switch does not sit in silence until the
+    /// no-speech watchdog; when it cannot be, `onLiveFailure` tells the app,
+    /// which ends the turn.
     private func handleConfigurationChange() {
-        guard !handlingConfigChange else { return }
+        guard !handlingConfigChange, !lookAgainScheduled else { return }
         handlingConfigChange = true
         defer { handlingConfigChange = false }
 
         lock.lock()
-        let live = onChunks
-        let sampleRate = outputFormat?.sampleRate ?? 16_000
-        let chunkBytes = chunker.chunkBytes
+        let live = onChunks != nil
         lock.unlock()
 
-        if let engine, tapInstalled {
+        let now = ProcessInfo.processInfo.systemUptime
+        let target = InputDeviceInfo.captureTarget(
+            preferBuiltInMic: preferBuiltInMic && governor.pinAllowed(now: now)
+        )
+        // A paused idle engine is fine as it is; a live one has to be running.
+        let stopped = live && engine?.isRunning != true
+        let matches = !stopped && graphStillMatches(target: target)
+        switch governor.configurationChanged(now: now, graphMatches: { matches }) {
+        case let .lookAgain(at):
+            lookAgainScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, at - now)) { [weak self] in
+                guard let self else { return }
+                self.lookAgainScheduled = false
+                self.handleConfigurationChange()
+            }
+        case .keep:
+            break
+        case .restart:
+            logStderr(
+                "restarting after a configuration change: \(describeGraph(stopped: stopped)) → \(describeTarget(target))"
+            )
+            restartAfterChange(live: live)
+        case .restartUnpinned:
+            logStderr(
+                "capture restarted \(governor.burstLimit) times in \(Int(governor.burstWindow)) s; "
+                    + "following the system default input for \(Int(governor.pinSuspension)) s"
+            )
+            restartAfterChange(live: live)
+        case .giveUp:
+            logStderr("capture keeps restarting; leaving it until the next take")
+            if live {
+                failLive()
+            }
+            // No graph, no observer: nothing left to post another change.
+            // The next `start` builds a fresh one.
+            rebuildGraph()
+        }
+    }
+
+    /// Idle: re-prepare, which rebuilds only if the graph no longer fits.
+    /// Live: the same, then tap and IO again, keeping the session's
+    /// partial chunk.
+    private func restartAfterChange(live: Bool) {
+        let sampleRate = outputFormat?.sampleRate ?? 16_000
+        guard live else {
+            prepareIdle(sampleRate: sampleRate)
+            return
+        }
+        if let engine {
             removeTap(from: engine)
         }
         ioRunning = false
-        converter = nil
-        hardwareFormat = nil
-
-        if let live {
-            do {
-                try start(
-                    sampleRate: sampleRate,
-                    chunkBytes: chunkBytes,
-                    preferBuiltInMic: preferBuiltInMic,
-                    onChunks: live
-                )
-                logStderr("engine restarted after a device change")
-            } catch let error as OpenError {
-                logStderr("engine could not restart after a device change: \(error.message)")
-            } catch {
-                logStderr("engine could not restart after a device change")
+        do {
+            let reused = try openIO(sampleRate: sampleRate)
+            if reused {
+                // A new graph is counted in `finishRebuild`.
+                governor.didRestart(now: ProcessInfo.processInfo.systemUptime)
             }
-        } else {
-            prepareIdle(sampleRate: sampleRate)
+            logStderr("engine restarted after a configuration change")
+        } catch {
+            failLive()
         }
+    }
+
+    /// End the live session, keeping what it captured, and tell the app.
+    private func failLive() {
+        logStderr("engine could not restart after a configuration change")
+        let tail = releaseSession(dropTail: false)
+        onLiveFailure?(
+            OpenError(
+                code: .audioDevice,
+                message: "The microphone stopped after the audio device changed.",
+                hint: "Try dictating again."
+            ),
+            tail
+        )
+    }
+
+    /// For the log: the device and format the graph was built for, and what
+    /// the hardware reports now. No device names or IDs — see
+    /// `InputDeviceInfo`.
+    private func describeGraph(stopped: Bool) -> String {
+        guard let engine else { return "no graph" }
+        let now = currentHardwareFormat(engine)
+        return "\(describeTarget(graphTarget)) \(describeFormat(hardwareFormat)) "
+            + "(now \(describeFormat(now))\(stopped ? ", engine stopped" : ""))"
+    }
+
+    private func describeTarget(_ target: AudioDeviceID?) -> String {
+        target == nil ? "default input" : "built-in microphone"
+    }
+
+    private func describeFormat(_ format: AVAudioFormat?) -> String {
+        guard let format else { return "unknown format" }
+        return "\(Int(format.sampleRate)) Hz \(format.channelCount) ch"
     }
 
     private func handleTap(_ buffer: AVAudioPCMBuffer) {

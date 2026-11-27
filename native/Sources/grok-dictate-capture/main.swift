@@ -21,6 +21,10 @@
 ///   {"type":"drained","sessionId":"..."}
 ///   {"type":"error","sessionId":"...","code":"audio_device"|"audio_permission","message":"...","hint":"..."}
 ///
+/// `error` ends the session, with no `drained` after it: in place of
+/// `started` when the device cannot open, or after it when the microphone
+/// cannot be brought back from a device change (the chunks before it stand).
+///
 /// Unknown stdin lines: log to stderr, do not die.
 /// A close of stdin or SIGTERM: stop the device if open, drain, exit 0.
 /// The capture graph is prepared at process launch (no IO, no orange
