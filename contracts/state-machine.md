@@ -101,6 +101,7 @@ Carried alongside the state; not part of it.
 | `TRANSCRIPT_INTERIM`        | `recording`                  | `hud(recording)` with the new preview                                                                                           |
 | `TRANSCRIPT_FINAL`          | `recording`                  | append to `committed`; **not inserted yet** — see §7                                                                            |
 | `FRONTMOST`                 | `recording`                  | records `targetBundleId`                                                                                                        |
+| `CAPTURE_DEVICE`            | `recording`                  | records the device's transport, so a silent turn's hint names a Bluetooth headset only when one recorded (§15)                  |
 | `TURN_ENDED`                | as `processing`+`TURN_ENDED` | `stop_capture` first — the key may still be held, and the device must not stay open — then the server ended the turn on its own |
 | `SECURE_INPUT(true)`        | `blocked`                    | `stop_capture`, `finish_stt` — the turn still finishes so the text is not lost, but it will never be inserted (§8)              |
 | `SESSION_ERROR`             | `idle`                       | `cancel_capture`, `abort_stt`, then §10                                                                                         |
@@ -323,3 +324,15 @@ The drain is bounded by a short timer in `CaptureCoordinator` (`DRAIN_TIMEOUT_MS
 **`ok: true` with `verified` not `true` means "typed, unconfirmed" on the wire and in history.** The HUD does not overlay a paragraph for it — a false "not inserted" / "typed, unconfirmed" pill over text that landed was worse than a silent drop the user will retry with ⌃⌘V. Since 2026-09-06 the Unicode tier never reports anything but `null`; the paste tier is the one that can say `true`, on a read receipt from the OS.
 
 Two deliberate trades. The unconfirmed pill plays **no error cue**: verification is impossible for a whole class of ordinary targets, so a cue there would fire on good dictations and train the user to ignore the one sound that means something. And `verification_failed` — posted, and proven not to have landed — arrives with `tier: 'unicode'`, because the tier that _ran_ is what a history row should name; nothing may read `tier === 'none'` as "it failed".
+
+---
+
+## 15. The 2026-11-27 analysis
+
+`docs/analysis-2026-11-27/` reopened this contract for the fixes below. None of them changes the diagram.
+
+### 15.1 The silent-microphone hint names the device that recorded
+
+A turn that ends with no words and a peak below the silent threshold says "The microphone sent no sound." Its hint used to tell the user to reconnect a Bluetooth headset every time. Since 0.6.0 records from the built-in microphone even when a headset is the default input, that sent people to the one device the app had deliberately not used.
+
+The orchestrator now forwards the transport from `onStarted` as `CAPTURE_DEVICE`, and the hint depends on it. A Bluetooth transport keeps the headset advice. Any other known transport drops it. An unknown transport (the Chromium fallback, or one CoreAudio could not name) keeps the hedge, because it could still be the headset. Only the transport crosses the boundary, never a device name or UID (`CaptureDeviceInfo`).

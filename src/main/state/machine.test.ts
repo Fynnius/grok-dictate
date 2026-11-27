@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { CaptureDeviceTransport } from '@contracts/events.js';
 import type { InsertOutcome } from '@contracts/ports.js';
 import { appError } from '@shared/result.js';
 import {
@@ -842,6 +843,47 @@ describe('failure paths', () => {
     expect(view).toMatchObject({ kind: 'error', message: 'The microphone sent no sound.' });
     // §4: "Errors carry actionable text."
     expect(view && 'hint' in view ? view.hint : null).toContain('Microphone permission');
+  });
+
+  describe('the silent-microphone hint follows the device that recorded', () => {
+    const silentTurn = (transport: CaptureDeviceTransport | null): string | null => {
+      const { effects } = run([
+        { type: 'PTT_DOWN', ts: 1 },
+        { type: 'CAPTURE_DEVICE', sessionId: 's1', transport },
+        { type: 'PTT_UP', ts: 2 },
+        { type: 'TURN_ENDED', sessionId: 's1', durationSec: 0 },
+      ]);
+      const view = huds(effects)[0]?.view;
+      return view && 'hint' in view ? view.hint : null;
+    };
+
+    it('does not send a built-in microphone user to their headset', () => {
+      // 0.6.0 records from the built-in mic even with a headset as the default
+      // input; "reconnect it" pointed at the one device that was not used.
+      const hint = silentTurn('built_in');
+      expect(hint).not.toContain('Bluetooth');
+      expect(hint).toContain('Microphone permission');
+    });
+
+    it('names the headset when a Bluetooth device recorded', () => {
+      expect(silentTurn('bluetooth')).toContain('Bluetooth headset did not switch');
+      expect(silentTurn('bluetooth_le')).toContain('Bluetooth headset did not switch');
+    });
+
+    it('keeps the hedge when the device is unknown', () => {
+      expect(silentTurn(null)).toContain('a Bluetooth headset');
+      expect(silentTurn('unknown')).toContain('a Bluetooth headset');
+    });
+
+    it('starts every turn unknown, not with the last turn’s device', () => {
+      const { snapshot } = run([
+        { type: 'PTT_DOWN', ts: 1 },
+        { type: 'CAPTURE_DEVICE', sessionId: 's1', transport: 'built_in' },
+        { type: 'CANCEL' },
+        { type: 'PTT_DOWN', ts: 3 },
+      ]);
+      expect(snapshot.ctx.inputTransport).toBeNull();
+    });
   });
 
   it('blames the silence when the microphone was working (§19.4)', () => {

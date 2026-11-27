@@ -617,6 +617,14 @@ describe('W0 timing channel', () => {
     expect(joined).not.toContain('secret');
   });
 
+  it('hands the device transport to the machine for the no-speech hint', () => {
+    const { orchestrator, audio } = harness({ announceStart: false });
+    orchestrator.dispatch({ type: 'PTT_DOWN', ts: 1 });
+    expect(orchestrator.snapshot.ctx.inputTransport).toBeNull();
+    audio.handlers?.onStarted(16_000, { transport: 'built_in', sampleRateHz: 48_000 });
+    expect(orchestrator.snapshot.ctx.inputTransport).toBe('built_in');
+  });
+
   it('omits device_ fields from the summary when the adapter reported nothing', () => {
     const lines: string[] = [];
     addLogSink((_line, record) => {

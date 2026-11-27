@@ -16,6 +16,7 @@ import {
   type SecureInputHolder,
 } from '@contracts/helper-protocol.js';
 import type {
+  CaptureDeviceTransport,
   HistoryEntry,
   HudView,
   NotInsertedReason,
@@ -57,6 +58,13 @@ export type SessionEvent =
   | { type: 'INSERT_TIMEOUT'; sessionId: string }
   | { type: 'RECORDING_CAP_REACHED'; sessionId: string }
   | { type: 'LEVEL'; sessionId: string; level: number }
+  /**
+   * The capture device actually opened for this turn, as `onStarted` reported
+   * it; `null` when the adapter could not say (the Chromium fallback). Only the
+   * transport — no name, no UID (`CaptureDeviceInfo`). Added 2026-11-27 so
+   * `noSpeechCopy` blames a Bluetooth headset only when one was recording.
+   */
+  | { type: 'CAPTURE_DEVICE'; sessionId: string; transport: CaptureDeviceTransport | null }
   | { type: 'TICK'; now: number }
   /**
    * The orchestrator dropped a short silent tap after drain, without waiting
@@ -154,6 +162,8 @@ export interface SessionContext {
    * with no words — see `noSpeechCopy`.
    */
   readonly peakLevel: number;
+  /** The `CAPTURE_DEVICE` transport of this turn, for `noSpeechCopy`. */
+  readonly inputTransport: CaptureDeviceTransport | null;
   readonly lastTranscript: string | null;
   /**
    * A press that arrived while busy (§5), and the mode it asks for. `'hold'`
@@ -240,6 +250,7 @@ export const INITIAL_CONTEXT: SessionContext = {
   interim: '',
   level: 0,
   peakLevel: 0,
+  inputTransport: null,
   lastTranscript: null,
   pendingStart: null,
   secureInput: false,
@@ -473,6 +484,7 @@ function startSession(ctx: SessionContext, mode: SessionMode, env: MachineEnv): 
     // Per turn, not per app: last turn's loud microphone says nothing about
     // whether this one's is muted.
     peakLevel: 0,
+    inputTransport: null,
     pendingStart: null,
     startedAt,
     elapsedMs: 0,
@@ -857,7 +869,7 @@ function toIdleWithError(ctx: SessionContext, error: AppError): Step {
     // has never seen a microphone level. Here we have one, so the same turn
     // gets the same answer as `endTurn`'s (§19.4) rather than two different
     // explanations of one silence depending on which timer noticed it.
-    const { message, hint } = noSpeechCopy(ctx.peakLevel);
+    const { message, hint } = noSpeechCopy(ctx.peakLevel, ctx.inputTransport);
     effects.push({ type: 'hud', view: { kind: 'error', message, hint } });
   } else {
     effects.push({
@@ -907,24 +919,48 @@ const SILENT_PEAK = 0.002;
  * over the turn separates the two cases exactly. The user asked for that
  * distinction by name — "then you can just search for the issue if the
  * microphone is dead or if I just didn't speak" (§19.4).
+ *
+ * **The Bluetooth advice depends on the device that recorded** (2026-11-27,
+ * docs/analysis-2026-11-27/03-startup-usability.md §1). Since 0.6.0 records
+ * from the built-in microphone even when a headset is the default input, the
+ * old unconditional "reconnect it" sent the user to the one device the app had
+ * deliberately not used. A Bluetooth transport keeps the headset advice; any
+ * other known transport drops it; an unknown one keeps the hedge, because then
+ * it could still be the headset.
  */
-export function noSpeechCopy(peakLevel: number): { message: string; hint: string } {
-  return peakLevel < SILENT_PEAK
-    ? {
-        message: 'The microphone sent no sound.',
-        hint: 'It is muted, a Bluetooth headset did not switch to its microphone (reconnect it), or Grok Dictate has no Microphone permission in System Settings → Privacy & Security.',
-      }
-    : {
-        message: 'No speech was detected.',
-        hint: 'The microphone was picking up sound, but nothing recognisable was said.',
-      };
+export function noSpeechCopy(
+  peakLevel: number,
+  transport: CaptureDeviceTransport | null = null,
+): { message: string; hint: string } {
+  if (peakLevel >= SILENT_PEAK) {
+    return {
+      message: 'No speech was detected.',
+      hint: 'The microphone was picking up sound, but nothing recognisable was said.',
+    };
+  }
+  const permission =
+    'Grok Dictate has no Microphone permission in System Settings → Privacy & Security.';
+  const message = 'The microphone sent no sound.';
+  if (transport === 'bluetooth' || transport === 'bluetooth_le') {
+    return {
+      message,
+      hint: `The Bluetooth headset did not switch to its microphone (reconnect it), it is muted, or ${permission}`,
+    };
+  }
+  if (transport === null || transport === 'unknown') {
+    return {
+      message,
+      hint: `It is muted, a Bluetooth headset did not switch to its microphone (reconnect it), or ${permission}`,
+    };
+  }
+  return { message, hint: `It is muted, or ${permission}` };
 }
 
 /** The turn ended with nothing said, or with text but no more finals coming. */
 function endTurn(ctx: SessionContext, durationSec: number | null, env: MachineEnv): Step {
   const withDuration: SessionContext = { ...ctx, durationSec };
   if (committedText(withDuration).length === 0) {
-    const { message, hint } = noSpeechCopy(withDuration.peakLevel);
+    const { message, hint } = noSpeechCopy(withDuration.peakLevel, withDuration.inputTransport);
     return step('idle', { ...withDuration, sessionId: null, interim: '', pendingStart: null }, [
       { type: 'hud', view: { kind: 'error', message, hint } },
       { type: 'tray', state: 'idle', secureInput: withDuration.secureInput },
@@ -1078,6 +1114,7 @@ function reduceIdle(snapshot: Snapshot, event: PostSecureEvent, env: MachineEnv)
     case 'INSERT_TIMEOUT':
     case 'RECORDING_CAP_REACHED':
     case 'SILENCE_GATED':
+    case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while idle', event);
   }
 }
@@ -1166,6 +1203,9 @@ function reduceRecording(snapshot: Snapshot, event: PostSecureEvent, env: Machin
         { ...ctx, targetBundleId: event.app.bundleId, targetName: event.app.name },
         [],
       );
+
+    case 'CAPTURE_DEVICE':
+      return step('recording', { ...ctx, inputTransport: event.transport }, []);
 
     case 'TRANSCRIPT_INTERIM': {
       const next = { ...ctx, interim: event.text };
@@ -1325,6 +1365,7 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
     case 'RECORDING_CAP_REACHED':
     case 'LEVEL':
     case 'TICK':
+    case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while processing', event);
   }
 }
@@ -1419,6 +1460,7 @@ function reduceInserting(snapshot: Snapshot, event: PostSecureEvent, env: Machin
     case 'LEVEL':
     case 'TICK':
     case 'SILENCE_GATED':
+    case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while inserting', event);
   }
 }
@@ -1537,6 +1579,7 @@ function reduceBlocked(snapshot: Snapshot, event: PostSecureEvent, env: MachineE
     case 'LEVEL':
     case 'TICK':
     case 'SILENCE_GATED':
+    case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while blocked', event);
   }
 }

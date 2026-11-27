@@ -291,6 +291,13 @@ export class Orchestrator {
             // reaches the summary line, not just this one event.
             if (this.#timing !== null) this.#timing.device = device ?? null;
             this.#mark('device_open', deviceTimingFields(device));
+            // The machine needs the transport too, to say "reconnect your
+            // headset" only when a headset was the device recording.
+            this.dispatch({
+              type: 'CAPTURE_DEVICE',
+              sessionId,
+              transport: device?.transport ?? null,
+            });
             this.#flushStartCue();
           },
         });
