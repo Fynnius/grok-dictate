@@ -57,7 +57,7 @@ export function errorFromSttHandshake(
 
   return appError(
     'stt_connect',
-    `The xAI speech service refused the connection (HTTP ${String(status)}).`,
+    `${auth === 'grok-com' ? 'grok.com' : 'The xAI API'} refused the connection (HTTP ${String(status)}).`,
     'Try again in a moment. The audio just recorded is still in memory.',
   );
 }

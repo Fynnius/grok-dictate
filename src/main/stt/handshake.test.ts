@@ -33,8 +33,14 @@ describe('errorFromSttHandshake', () => {
 
   it('keeps the generic refusal for a 500 with no body', () => {
     const error = errorFromSttHandshake(500, '');
-    expect(error.message).toContain('HTTP 500');
+    expect(error.message).toBe('The xAI API refused the connection (HTTP 500).');
     expect(error.hint).toContain('Try again');
+  });
+
+  it('names grok.com, not the xAI API, when the socket used cookies (03 #9)', () => {
+    expect(errorFromSttHandshake(502, '', 'grok-com').message).toBe(
+      'grok.com refused the connection (HTTP 502).',
+    );
   });
 
   it('points at grok.com sign-in on 401 when the socket used cookies', () => {

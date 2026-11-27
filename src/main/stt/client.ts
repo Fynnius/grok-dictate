@@ -274,6 +274,20 @@ interface TurnDeps {
   readonly timeouts: SttTimeouts;
 }
 
+/**
+ * The transport as the user knows it, in error copy. "The xAI speech service"
+ * was wrong on the grok.com path, where most dictation happens (03 #9).
+ */
+interface ServiceName {
+  /** Starts a sentence. */
+  readonly subject: string;
+  /** Inside one. */
+  readonly object: string;
+}
+
+const GROK_COM_SERVICE: ServiceName = { subject: 'grok.com', object: 'grok.com' };
+const XAI_API_SERVICE: ServiceName = { subject: 'The xAI API', object: 'the xAI API' };
+
 type SttConnectAuth =
   | { readonly kind: 'bearer'; readonly bearer: Bearer }
   | { readonly kind: 'grok-com'; readonly cookieHeader: string };
@@ -286,6 +300,8 @@ class SttTurnImpl implements SttTurn {
   readonly #accumulator = new TranscriptAccumulator();
   readonly #timers = new Map<TimerName, NodeJS.Timeout>();
   readonly #startedAt: number;
+  /** Who the user is talking to, for error copy (03 #9): grok.com or the xAI API. */
+  readonly #service: ServiceName;
 
   #socket: WebSocket | null = null;
   /** PCM captured before `transcript.created`. */
@@ -332,6 +348,9 @@ class SttTurnImpl implements SttTurn {
     this.#log = deps.logger.child('stt');
     this.#startedAt = deps.now();
     this.#livenessTimeoutMs = deps.timeouts.livenessMs;
+    this.#service = isGrokComSttModel(resolveWireSttModel(options.model ?? DEFAULT_STT_MODEL))
+      ? GROK_COM_SERVICE
+      : XAI_API_SERVICE;
 
     // `pipeline.rs:198-209` — 10 s, disarmed by the first transcript. It exists
     // because "macOS may return silence instead of an error" when microphone
@@ -559,7 +578,7 @@ class SttTurnImpl implements SttTurn {
         this.#fail(
           appError(
             'stt_protocol',
-            'The xAI speech service accepted the connection but never started a transcript.',
+            `${this.#service.subject} accepted the connection but never started a transcript.`,
             'Try again. If it keeps happening, the streaming API may have changed.',
           ),
         );
@@ -629,14 +648,14 @@ class SttTurnImpl implements SttTurn {
       this.#fail(
         appError(
           'auth_expired',
-          `The xAI speech service rejected the login (HTTP ${String(status)}).`,
+          `${this.#service.subject} rejected the login (HTTP ${String(status)}).`,
           'Open the Sign in window and paste a fresh xAI API key, or run `grok` in a terminal.',
         ),
       );
       return;
     }
 
-    void this.#failUnknownHandshake(request, response, status, headers);
+    void this.#failUnknownHandshake(auth, request, response, status, headers);
   }
 
   /**
@@ -644,6 +663,7 @@ class SttTurnImpl implements SttTurn {
    * can say the model is missing instead of a generic refused-connection.
    */
   async #failUnknownHandshake(
+    auth: SttConnectAuth,
     request: ClientRequest,
     response: IncomingMessage,
     status: number,
@@ -659,7 +679,7 @@ class SttTurnImpl implements SttTurn {
       headers: { ...headers },
       body,
     });
-    this.#fail(errorFromSttHandshake(status, body));
+    this.#fail(errorFromSttHandshake(status, body, auth.kind));
   }
 
   #retryAfterRateLimit(auth: SttConnectAuth, headers: IncomingHttpHeaders): void {
@@ -669,7 +689,7 @@ class SttTurnImpl implements SttTurn {
       this.#fail(
         appError(
           'stt_rate_limited',
-          'The xAI speech service is rate limiting this account.',
+          `${this.#service.subject} is rate limiting this account.`,
           retryAfter === null
             ? 'Wait a few seconds and try again.'
             : `Wait about ${String(Math.ceil(retryAfter / 1000))} seconds and try again.`,
@@ -693,7 +713,7 @@ class SttTurnImpl implements SttTurn {
       this.#fail(
         appError(
           'stt_rate_limited',
-          'The xAI speech service is rate limiting this account.',
+          `${this.#service.subject} is rate limiting this account.`,
           `It asked us to wait ${String(Math.ceil(delay / 1000))} seconds. Try again after that.`,
         ),
       );
@@ -754,7 +774,7 @@ class SttTurnImpl implements SttTurn {
         this.#fail(
           appError(
             'stt_protocol',
-            `The xAI speech service reported an error: ${frame.message}`,
+            `${this.#service.subject} reported an error: ${frame.message}`,
             'Try again. The audio just recorded is still in memory.',
           ),
         );
@@ -884,7 +904,7 @@ class SttTurnImpl implements SttTurn {
         this.#fail(
           appError(
             'stt_connect',
-            'The connection to the xAI speech service stopped responding.',
+            `The connection to ${this.#service.object} stopped responding.`,
             'Check your network connection and try again — nothing was typed.',
           ),
         );
@@ -995,7 +1015,7 @@ class SttTurnImpl implements SttTurn {
     this.#fail(
       appError(
         'stt_connect',
-        'The connection to the xAI speech service dropped mid-sentence.',
+        `The connection to ${this.#service.object} dropped mid-sentence.`,
         'Check your network connection and try again — nothing was typed.',
         { code, reason },
       ),
@@ -1008,7 +1028,7 @@ class SttTurnImpl implements SttTurn {
       this.#fail(
         appError(
           'stt_connect',
-          `Connecting to the xAI speech service timed out after ${String(Math.round(this.#deps.timeouts.connectMs / 1000))} seconds.`,
+          `Connecting to ${this.#service.object} timed out after ${String(Math.round(this.#deps.timeouts.connectMs / 1000))} seconds.`,
           'Check your network connection and try again.',
           error,
         ),
@@ -1024,7 +1044,7 @@ class SttTurnImpl implements SttTurn {
     this.#fail(
       appError(
         'stt_connect',
-        'The connection to the xAI speech service failed.',
+        `The connection to ${this.#service.object} failed.`,
         'Try again. If it keeps happening, check your network connection.',
         error,
       ),
@@ -1072,7 +1092,7 @@ class SttTurnImpl implements SttTurn {
     this.#fail(
       appError(
         'stt_connect',
-        'Grok Dictate could not reach the xAI speech service.',
+        `Grok Dictate could not reach ${this.#service.object}.`,
         'Check your network connection and try again — nothing was typed.',
         cause ?? undefined,
       ),

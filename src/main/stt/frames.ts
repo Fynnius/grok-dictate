@@ -161,7 +161,7 @@ export function parseServerFrame(raw: string): ServerFrame {
         message:
           parsed.success && parsed.data.message !== undefined && parsed.data.message.length > 0
             ? parsed.data.message
-            : 'the xAI speech service reported an error with no message',
+            : 'no message was given',
       };
     }
     default:

@@ -557,6 +557,22 @@ describe('end of turn', () => {
     expect(handlers.errors).toHaveLength(0);
   });
 
+  it('names the transport in its errors: grok.com or the xAI API (03 #9)', async () => {
+    const api = start();
+    await waitFor(() => api.handlers.ready > 0);
+    server.reset();
+    await waitFor(() => api.handlers.errors.length === 1);
+    expect(api.handlers.errors[0]?.message).toBe(
+      'The connection to the xAI API dropped mid-sentence.',
+    );
+
+    const web = start({ model: 'grok-stt-2-fast' }, { grokCom: staticGrokCom('sso-rw=x') });
+    await waitFor(() => web.handlers.ready > 0);
+    server.serverError('busy');
+    await waitFor(() => web.handlers.errors.length === 1);
+    expect(web.handlers.errors[0]?.message).toBe('grok.com reported an error: busy');
+  });
+
   it('reports a drop that happens mid-utterance, which is not benign', async () => {
     const { handlers } = start();
     await waitFor(() => handlers.ready > 0);
