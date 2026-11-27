@@ -346,3 +346,9 @@ The tail now stays in `interim` while the insert is in flight. `finishInsert` bu
 The reducer logs a warn with `interim_chars_at_done` when a tail is kept, and the orchestrator puts the same count on every `turn done` line, so how often this happens can be measured. Both are counts; the text is never logged.
 
 A turn whose `committed` is empty still ends in the no-speech error, even with interim text. That case is not changed here.
+
+### 15.3 A helper restart ends a hold
+
+Only the helper reports Fn. When it exits and the supervisor restarts it, a hold in progress has lost its `ptt_up`: the new helper starts with Fn up, so the release produces no frame, and the turn stayed in `recording` with the microphone open, output muted and Esc held until `MAX_RECORDING_MS` (04-bugs.md B3).
+
+The composition root calls `Orchestrator.helperRestarting()` on every restartable exit. In `recording` with `mode=hold`, or with `pendingStart = hold`, it dispatches `PTT_UP`. The turn ends as a release, not a cancel, so what was said is still typed. A queued hold is cleared the same way, because its drain would start a recording no release could end. Hands-free needs no key held and is left alone. The reducer is unchanged: this is a `PTT_UP` like any other.

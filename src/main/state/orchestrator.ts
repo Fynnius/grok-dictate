@@ -769,6 +769,27 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * The helper exited and the supervisor is restarting it. Call on every
+   * `willRestart` exit.
+   *
+   * Only the helper reports Fn, so a hold that was in progress has lost its
+   * `ptt_up`: the new helper starts with Fn up and the release produces no
+   * frame. Waiting for it left the turn recording — microphone open, output
+   * muted, Esc held — until the 10-minute cap (docs/analysis-2026-11-27/
+   * 04-bugs.md B3). The turn is finished as if Fn had been released, which
+   * keeps what was said rather than discarding it. A hold queued while busy
+   * (§5) is cleared the same way, or its drain would start a recording no
+   * release could end. Hands-free needs no key held and is left alone.
+   */
+  helperRestarting(): void {
+    const { state, ctx } = this.#snapshot;
+    const holding = (state === 'recording' && ctx.mode === 'hold') || ctx.pendingStart === 'hold';
+    if (!holding) return;
+    this.#log.warn('helper restarting while Fn was held — treating it as released', { state });
+    this.dispatch({ type: 'PTT_UP', ts: this.#env.now() });
+  }
+
   /** The renderer's *Copy* button — the only renderer Copy path. Insertion may also publish a promise; §5.8 was repealed. */
   copyToClipboard(text: string): void {
     this.#deps.native.copy(text);
