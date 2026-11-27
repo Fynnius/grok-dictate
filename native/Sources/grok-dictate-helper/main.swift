@@ -62,7 +62,7 @@ let usage = """
 
                             Exits 0 only if the AX tier would run *and* be
                             believed; 1 if the ladder would fall through to
-                            Unicode injection, whether because the attribute is
+                            the next tier, whether because the attribute is
                             not settable or because the write was discarded.
 
     --probe-paste OPTIONS

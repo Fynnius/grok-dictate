@@ -96,6 +96,10 @@ struct ClipboardDisciplineTests {
                 "unicode proven not landed", .failed(reason: "no"), .failed(reason: "no"),
                 .notLanded(reason: "the field did not change"), "com.apple.Notes"
             ),
+            (
+                "ax discarded, paste took it", .confirmed, .notLanded(reason: "the caret did not move"),
+                .succeeded, "com.apple.Notes"
+            ),
             ("everything fails", .failed(reason: "no"), .failed(reason: "no"), .failed(reason: "no"), "com.apple.Notes"),
             ("target moved", .confirmed, .confirmed, .succeeded, "com.microsoft.VSCode"),
             ("no target check", .failed(reason: "no"), .failed(reason: "no"), .failed(reason: "no"), nil),
@@ -128,6 +132,8 @@ struct ClipboardDisciplineTests {
             (TierAttempt.confirmed, TierAttempt.succeeded),
             (.failed(reason: "no"), .succeeded),
             (.failed(reason: "no"), .failed(reason: "no")),
+            // A discarded AX write pastes under `auto`. Not here.
+            (.notLanded(reason: "the caret did not move"), .succeeded),
         ] {
             let (router, pasteboard, paste, _) = self.router(
                 paste: .confirmed, ax: ax, unicode: unicode)

@@ -177,9 +177,9 @@ struct InsertionLadderTests {
     @Test("an AX tier that proved its own write vanished still falls through")
     func axNotLandedFallsThrough() {
         // The AX tier reads the caret back *before* the fall-through, so its
-        // "did not land" is a decline and the ladder answers it by typing the
-        // text instead — the Arc recovery path. Treating it as terminal would
-        // delete that.
+        // "did not land" is a decline and the ladder answers it with the next
+        // rungs — the Arc recovery path. Treating it as terminal would delete
+        // that. Here the stub paste tier declines, so typing recovers the text.
         let (ladder, _, unicode) = self.ladder(
             ax: .notLanded(reason: "the selected range is still {12, 0}"),
             unicode: .confirmed
@@ -188,6 +188,102 @@ struct InsertionLadderTests {
         #expect(outcome.tier == .unicode)
         #expect(outcome.ok)
         #expect(unicode.calls == ["hallo"])
+    }
+
+    private func discardLadder(
+        paste: TierAttempt,
+        ax: TierAttempt = .notLanded(reason: "the selected range is still {0, 0}")
+    ) -> (InsertionLadder, StubPasteInserter, StubUnicodeInserter) {
+        let pasteStub = StubPasteInserter(result: paste)
+        let unicodeStub = StubUnicodeInserter(result: .succeeded)
+        let ladder = InsertionLadder(
+            paste: pasteStub,
+            accessibility: StubAccessibilityInserter(result: ax),
+            unicode: unicodeStub,
+            frontmost: StubFrontmost(bundleId: "com.cmuxterm.app", name: "cmux")
+        )
+        return (ladder, pasteStub, unicodeStub)
+    }
+
+    @Test("an AX write the target discarded is pasted, not typed, under auto")
+    func axDiscardedPastes() {
+        // 03 #7: cmux stopped matching the terminal signature, took the AX
+        // write, threw it away, and the text was then *typed* into xterm.js —
+        // the path the paste tier exists to avoid. An app that discards an AX
+        // write has proved it ignores AX; paste comes with a receipt.
+        let (ladder, paste, unicode) = discardLadder(paste: .confirmed)
+        let outcome = ladder.run(text: "hallo", targetBundleId: nil, route: .auto)
+        #expect(outcome.tier == .paste)
+        #expect(outcome.ok)
+        #expect(outcome.verification == .confirmed)
+        #expect(paste.calls == ["hallo"])
+        #expect(unicode.calls.isEmpty)
+        #expect(paste.targets.first?.bundleId == "com.cmuxterm.app")
+    }
+
+    @Test("an AX write the target discarded is typed when the user chose type")
+    func axDiscardedRespectsType() {
+        // `insertMethod: type` is a promise that dictation never touches the
+        // clipboard, and a discarded AX write does not break it.
+        let (ladder, paste, unicode) = discardLadder(paste: .confirmed)
+        let outcome = ladder.run(text: "hallo", targetBundleId: nil, route: .type)
+        #expect(outcome.tier == .unicode)
+        #expect(paste.calls.isEmpty)
+        #expect(unicode.calls == ["hallo"])
+    }
+
+    @Test("a paste nobody read after a discarded AX write still falls through to typing")
+    func axDiscardedPasteDeclinedTypes() {
+        // The paste tier takes the pasteboard back before it declines, so
+        // typing next cannot produce the text twice.
+        let (ladder, paste, unicode) = discardLadder(paste: .failed(reason: "no read receipt"))
+        let outcome = ladder.run(text: "hallo", targetBundleId: nil, route: .auto)
+        #expect(outcome.tier == .unicode)
+        #expect(outcome.ok)
+        #expect(paste.calls == ["hallo"])
+        #expect(unicode.calls == ["hallo"])
+    }
+
+    @Test("a paste aborted after a discarded AX write stops the ladder")
+    func axDiscardedPasteAbortedStops() {
+        let (ladder, _, unicode) = discardLadder(paste: .aborted(reason: "shutting down"))
+        let outcome = ladder.run(text: "hallo", targetBundleId: nil, route: .auto)
+        #expect(outcome.tier == .paste)
+        #expect(outcome.ok == false)
+        #expect(unicode.calls.isEmpty)
+    }
+
+    @Test("an AX decline that discarded nothing still types and leaves the clipboard alone")
+    func axFailedDoesNotPaste() {
+        // Not settable, no focused element, an AXError, an unreadable caret:
+        // none of those is the app proving it ignores AX, and short text on the
+        // type route is meant to keep the clipboard untouched.
+        let (ladder, paste, unicode) = discardLadder(
+            paste: .confirmed, ax: .failed(reason: "kAXErrorCannotComplete (-25204)"))
+        let outcome = ladder.run(text: "hallo", targetBundleId: nil, route: .auto)
+        #expect(outcome.tier == .unicode)
+        #expect(paste.calls.isEmpty)
+        #expect(unicode.calls == ["hallo"])
+    }
+
+    @Test("when every rung after a discarded AX write fails, the error names all three")
+    func axDiscardedEverythingFails() {
+        let pasteStub = StubPasteInserter(result: .failed(reason: "no read receipt"))
+        let ladder = InsertionLadder(
+            paste: pasteStub,
+            accessibility: StubAccessibilityInserter(
+                result: .notLanded(reason: "the selected range is still {0, 0}")),
+            unicode: StubUnicodeInserter(
+                result: .failed(reason: "could not create a private CGEventSource")),
+            frontmost: StubFrontmost(bundleId: "com.cmuxterm.app", name: "cmux")
+        )
+        let outcome = ladder.run(text: "hallo", targetBundleId: nil, route: .auto)
+        #expect(outcome.tier == .none)
+        #expect(outcome.reason == .noTier)
+        let error = outcome.error ?? ""
+        #expect(error.contains("AX: the selected range"))
+        #expect(error.contains("paste: no read receipt"))
+        #expect(error.contains("CGEventSource"))
     }
 
     @Test("when both tiers fail the outcome is none, not ok, and explains both")

@@ -17,7 +17,9 @@
 ///   *type route* — everything else.
 ///
 ///   1. **AX** — `AXUIElementSetAttributeValue` on `kAXSelectedTextAttribute`,
-///      confirmed by reading the caret back (`AXWriteVerification`).
+///      confirmed by reading the caret back (`AXWriteVerification`). If the
+///      target accepted the write and discarded it, **paste** is tried next,
+///      unless the user chose `type`.
 ///   2. **Unicode injection** — `CGEventKeyboardSetUnicodeString`. The events
 ///      carry no return channel, so posting them proves nothing.
 ///
@@ -161,9 +163,10 @@ public enum TierAttempt: Sendable, Equatable {
     /// no return channel, and the length check that used to infer one is gone.
     case confirmed
     /// The tier did its work, verification ran, and it proved the text is not
-    /// there. Only the Unicode tier can produce this — the AX tier reads back
-    /// *before* the fall-through, so its "did not land" is a `.failed` that the
-    /// ladder answers by trying the next rung, and it stays that way.
+    /// there. From the Unicode tier this is the end of the ladder. From the AX
+    /// tier it is a decline with evidence — the target took the write and
+    /// discarded it, the caret did not move — so the ladder still tries the
+    /// next rung, and under `auto` that rung is paste (see `run`).
     case notLanded(reason: String)
     /// Carries real diagnostic text — for the AX tier, the actual `AXError`,
     /// which is what settles
@@ -317,40 +320,7 @@ public final class InsertionLadder: InsertionPerforming {
         )
 
         if chosen == .paste {
-            switch paste.paste(text, into: current) {
-            case .confirmed:
-                return InsertionOutcome(
-                    tier: .paste,
-                    ok: true,
-                    verification: .confirmed,
-                    error: nil,
-                    frontmost: current
-                )
-            case let .aborted(reason):
-                // Shutdown mid-paste. Falling through would inject the
-                // transcript while the helper is quitting.
-                return InsertionOutcome(
-                    tier: .paste,
-                    ok: false,
-                    error: reason,
-                    frontmost: current
-                )
-            case let .failed(reason):
-                // The paste tier has already taken the pasteboard back by the
-                // time it says this, so injecting below cannot produce the text
-                // twice. That ordering is the tier's contract, not a hope.
-                reasons.append("paste: \(reason)")
-                log(.info, "the paste tier declined, falling through to Unicode injection — \(reason)")
-            case .succeeded:
-                // Not producible by `PasteInserting`. Do not fall through: if a
-                // future impl posted a chord that did land, injecting would
-                // type the transcript twice.
-                return InsertionOutcome(tier: .paste, ok: true, error: nil, frontmost: current)
-            case let .notLanded(reason):
-                // Also not producible today. Falling through is safe only if
-                // the tier already cleared; treat it as a decline.
-                reasons.append("paste: \(reason)")
-            }
+            if let outcome = pasteRung(text, into: current, reasons: &reasons) { return outcome }
 
             // The AX tier is skipped on this route. Either the text is long, in
             // which case an AX write of 2,000 characters into a field that
@@ -375,12 +345,33 @@ public final class InsertionLadder: InsertionPerforming {
                 // but it must not claim `verified`, or switching verification
                 // off would quietly restore the Arc bug *and* the green pill.
                 return InsertionOutcome(tier: .ax, ok: true, error: nil, frontmost: current)
-            case let .notLanded(reason), let .failed(reason):
-                // The AX tier's own "did not land" is a decline: it read the
-                // caret back *before* anything else ran, so falling through to
-                // Unicode is safe and is what recovers the text. Folded in here
-                // rather than given a branch of its own, because treating it as
-                // terminal would delete the recovery path the Arc fix relies on.
+            case let .notLanded(reason):
+                // The target accepted the write and discarded it — the caret
+                // did not move. Still a decline: it was read back *before*
+                // anything else ran, so falling through is safe and is what
+                // recovers the text. Treating it as terminal would delete the
+                // recovery path the Arc fix relies on.
+                //
+                // But not to Unicode first. An app that throws away an AX write
+                // has proved it ignores the obvious route, which is stronger
+                // evidence than the static terminal signature: in 2026-11 cmux
+                // stopped matching that signature and three short dictations
+                // were typed into xterm.js, where synthetic keys can be
+                // dropped. Paste has a receipt. Only under `auto` — `type` is a
+                // promise never to touch the clipboard.
+                reasons.append("AX: \(reason)")
+                if route == .type {
+                    log(.info, "AX tier declined, falling through to Unicode injection — \(reason)")
+                } else {
+                    log(.info, "AX tier declined, trying the paste tier — \(reason)")
+                    if let outcome = pasteRung(text, into: current, reasons: &reasons) {
+                        return outcome
+                    }
+                }
+            case let .failed(reason):
+                // A decline without a write that vanished — not settable, no
+                // focused element, an `AXError`, a caret that could not be
+                // read. Typing is the recovery, as it has always been.
                 reasons.append("AX: \(reason)")
                 log(.info, "AX tier declined, falling through to Unicode injection — \(reason)")
             case let .aborted(reason):
@@ -461,5 +452,51 @@ public final class InsertionLadder: InsertionPerforming {
             reason: .noTier,
             frontmost: current
         )
+    }
+
+    /// The paste rung, reached from the paste route and from an AX write the
+    /// target discarded. Returns the outcome when the ladder stops here, `nil`
+    /// when the tier declined and the caller should type instead.
+    private func pasteRung(
+        _ text: String,
+        into current: FrontmostAppInfo,
+        reasons: inout [String]
+    ) -> InsertionOutcome? {
+        switch paste.paste(text, into: current) {
+        case .confirmed:
+            return InsertionOutcome(
+                tier: .paste,
+                ok: true,
+                verification: .confirmed,
+                error: nil,
+                frontmost: current
+            )
+        case let .aborted(reason):
+            // Shutdown mid-paste. Falling through would inject the
+            // transcript while the helper is quitting.
+            return InsertionOutcome(
+                tier: .paste,
+                ok: false,
+                error: reason,
+                frontmost: current
+            )
+        case let .failed(reason):
+            // The paste tier has already taken the pasteboard back by the
+            // time it says this, so injecting below cannot produce the text
+            // twice. That ordering is the tier's contract, not a hope.
+            reasons.append("paste: \(reason)")
+            log(.info, "the paste tier declined, falling through to Unicode injection — \(reason)")
+            return nil
+        case .succeeded:
+            // Not producible by `PasteInserting`. Do not fall through: if a
+            // future impl posted a chord that did land, injecting would
+            // type the transcript twice.
+            return InsertionOutcome(tier: .paste, ok: true, error: nil, frontmost: current)
+        case let .notLanded(reason):
+            // Also not producible today. Falling through is safe only if
+            // the tier already cleared; treat it as a decline.
+            reasons.append("paste: \(reason)")
+            return nil
+        }
     }
 }
