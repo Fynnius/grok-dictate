@@ -27,6 +27,9 @@ final class HelperApp {
     private let reader = LineReader()
 
     private var tap: EventTapController?
+    /// The last install error reported, so a retry that fails the same way
+    /// stays quiet. Cleared by a successful install.
+    private var lastTapInstallFailure: String?
     private let permissions = ChangeTracker<Permissions>()
     private var secureInput: SecureInputMonitor?
     private var workspace: WorkspaceMonitor?
@@ -152,15 +155,20 @@ final class HelperApp {
         installTap()
         publishPermissionsIfChanged()
 
-        let secureInput = SecureInputMonitor { [weak self] enabled, holder in
-            self?.emit(.secureInput(enabled: enabled, holder: holder))
-            // Secure Input tears the tap down system-wide (§4.6), so the
-            // hotkey's liveness changes with it.
-            self?.publishPermissionsIfChanged()
-            if enabled {
-                self?.emit(.log(level: .warn, message: Self.secureInputWarnMessage(holder: holder)))
+        let secureInput = SecureInputMonitor(
+            onChange: { [weak self] enabled, holder in
+                self?.emit(.secureInput(enabled: enabled, holder: holder))
+                // Secure Input tears the tap down system-wide (§4.6), so the
+                // hotkey's liveness changes with it.
+                self?.publishPermissionsIfChanged()
+                if enabled {
+                    self?.emit(.log(level: .warn, message: Self.secureInputWarnMessage(holder: holder)))
+                }
+            },
+            onPoll: { [weak self] secureInputActive in
+                self?.recheckHotkeyWhileDead(secureInputActive: secureInputActive)
             }
-        }
+        )
         secureInput.start(pollInterval: settings.secureInputPollInterval)
         self.secureInput = secureInput
 
@@ -216,7 +224,10 @@ final class HelperApp {
     ///
     /// This rides the Secure Input timer rather than adding one: the two
     /// questions are asked at the same rate and answered by the same thread,
-    /// and a second timer would be a second thing to get wrong.
+    /// and a second timer would be a second thing to get wrong. Until
+    /// 2026-11-27 it only ran on a Secure Input *change*, so after a grant the
+    /// hotkey stayed dead until a relaunch; `recheckHotkeyWhileDead` is the
+    /// per-tick call that was missing.
     private func publishPermissionsIfChanged() {
         let trusted = isAccessibilityTrusted()
 
@@ -236,6 +247,20 @@ final class HelperApp {
         emit(
             .permissions(accessibility: changed.accessibility, hotkeyActive: changed.hotkeyActive)
         )
+    }
+
+    /// The 1 s tick, while the hotkey is not working.
+    ///
+    /// Runs while the tap is missing or disabled, and for one more tick after it
+    /// comes back so the recovery is published too. A healthy hotkey costs one
+    /// Mach-port query here and no Accessibility check. Skipped while Secure
+    /// Input is on: the tap cannot work then, retrying it every second would
+    /// only log, and `onChange` already calls `publishPermissionsIfChanged` on
+    /// both edges.
+    private func recheckHotkeyWhileDead(secureInputActive: Bool) {
+        guard !secureInputActive else { return }
+        guard tap?.isEnabled != true || permissions.current?.hotkeyActive != true else { return }
+        publishPermissionsIfChanged()
     }
 
     private func installTap() {
@@ -265,6 +290,7 @@ final class HelperApp {
         do {
             try controller.install(watchdogInterval: settings.tapWatchdogInterval)
             tap = controller
+            lastTapInstallFailure = nil
             emit(.log(level: .info, message: "event tap installed"))
         } catch {
             // Deliberately not fatal. The app still needs a helper that can
@@ -272,6 +298,10 @@ final class HelperApp {
             // take those down too, and would replace a specific, actionable
             // message with a process that vanishes.
             let detail = (error as? EventTapController.InstallError)?.description ?? "\(error)"
+            // Once per distinct failure: the 1 s recheck retries the install,
+            // and the same error every second would bury everything else.
+            guard detail != lastTapInstallFailure else { return }
+            lastTapInstallFailure = detail
             emit(.log(level: .error, message: "the hotkey is not active — \(detail)"))
         }
     }

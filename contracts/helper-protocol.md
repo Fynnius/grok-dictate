@@ -112,7 +112,10 @@ rather than fatal.
 | `hotkeyActive`  | A `CGEventTap` is installed **and enabled right now** — the honest question, since Secure Input tears the tap down system-wide while Accessibility stays granted (§4.6). |
 
 The helper also **retries the tap** on the same poll: granting Accessibility to
-a running app is enough, with no restart.
+a running app is enough, with no restart. The poll is the 1 s Secure Input
+timer, and it re-checks on every tick while the hotkey is dead (outside Secure
+Input). Until 2026-11-27 it re-checked only when Secure Input changed, so a
+grant did nothing until a relaunch.
 
 ### `insert_result`
 
