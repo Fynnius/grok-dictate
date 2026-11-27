@@ -59,6 +59,7 @@ import {
   CHUNK_DURATION_MS,
   END_OF_TURN_PADDING_MS,
   GROK_COM_ORIGIN,
+  GROK_COM_USER_AGENT,
   NO_SPEECH_TIMEOUT_MS,
   SAMPLE_RATE_HZ,
   SILENT_PEAK,
@@ -119,13 +120,6 @@ const CONNECT_RETRY_BUDGET_MS = 5_000;
 const NETWORK_RETRY_BASE_MS = 250;
 const NETWORK_RETRY_MAX_MS = 1_000;
 const NETWORK_RETRY_MIN_MS = 100;
-
-/**
- * grok.com's Cloudflare edge 401s `grok-dictate/0.1`. Chromium/Electron-like
- * is what composer dictate sends.
- */
-const GROK_COM_USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 /**
  * How long to wait after ending the turn before giving up on `transcript.done`.

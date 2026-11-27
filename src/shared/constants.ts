@@ -24,6 +24,12 @@ export const GROK_COM_STT_WS_PATH = '/ws/v1/stt';
 export const GROK_COM_PARTITION = 'persist:grok-com';
 /** Website `web_streaming_dictation_config.vad_threshold`. */
 export const GROK_COM_VAD_THRESHOLD = 0.3;
+/**
+ * grok.com's Cloudflare edge 401s `grok-dictate/0.1`. Chromium/Electron-like
+ * is what composer dictate sends.
+ */
+export const GROK_COM_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 /**
  * 16 kHz mono PCM16. `config.rs:36-48` (`sample_rate = 16000`).

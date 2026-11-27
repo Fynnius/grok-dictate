@@ -23,6 +23,32 @@
  *   npx tsx scripts/probe-stt.ts --wav … --model grok-stt-2-fast
  *
  * Auth: `XAI_API_KEY`, or a logged-in Grok CLI (`~/.grok/auth.json`).
+ *
+ * ## The partial-transcript A/B (docs/analysis-2026-11-27/02, plan steps 2-3)
+ *
+ * Replay a saved recording the way the app sends it — real-time paced (the
+ * default; `--fast` turns it off), untrimmed, language omitted — and change
+ * one thing per run. Compare the `# speech_final` word count in the summary.
+ *
+ *   BASE="--wav take.wav --transport grok-com --no-language --no-trim --endpointing 1500"
+ *   npx tsx scripts/probe-stt.ts $BASE --label a-current          # vad 0.3, as the app sends
+ *   npx tsx scripts/probe-stt.ts $BASE --label b-vad008 --vad-threshold 0.08
+ *   npx tsx scripts/probe-stt.ts $BASE --label c-vad0   --vad-threshold 0
+ *   npx tsx scripts/probe-stt.ts $BASE --label d-gain12 --gain-db 12
+ *   npx tsx scripts/probe-stt.ts $BASE --label e-ep5000 --endpointing 5000
+ *
+ *   --transport api|grok-com  `api` (default): wss://api.x.ai, bearer auth.
+ *                             `grok-com`: wss://grok.com, STT 2 Fast, and the
+ *                             app's `vad_threshold` unless overridden.
+ *   --vad-threshold <0..1>    sent as `vad_threshold`; 0 disables the gate.
+ *   --gain-db <dB>            amplify the PCM before sending (clipped samples
+ *                             are counted in the header).
+ *   --realtime / --fast       100 ms per 100 ms chunk (default) / one burst.
+ *
+ * grok.com auth: the app keeps its grok.com session in an Electron cookie
+ * partition, which a plain Node script cannot open. Export the `Cookie` header
+ * value of a signed-in grok.com session as `GROK_COM_COOKIE` for the run. It is
+ * sent as a header and never printed, logged or written to the dump.
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -34,6 +60,11 @@ import {
   AUTH_JSON_RELATIVE_PATH,
   CHUNK_BYTES,
   CHUNK_DURATION_MS,
+  GROK_COM_ORIGIN,
+  GROK_COM_STT_API_BASE,
+  GROK_COM_STT_WS_PATH,
+  GROK_COM_USER_AGENT,
+  GROK_COM_VAD_THRESHOLD,
   SAMPLE_RATE_HZ,
   STT_API_BASE,
   STT_WS_PATH,
@@ -61,6 +92,9 @@ interface Options {
   extraParams: [string, string][];
   maxSeconds: number;
   model: string | null; // null = omit the parameter (today's behaviour)
+  transport: 'api' | 'grok-com';
+  vadThreshold: number | null; // null = the transport's default
+  gainDb: number;
 }
 
 function parseArgs(argv: string[]): Options {
@@ -79,6 +113,9 @@ function parseArgs(argv: string[]): Options {
     extraParams: [],
     maxSeconds: 120,
     model: null,
+    transport: 'api',
+    vadThreshold: null,
+    gainDb: 0,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -119,6 +156,23 @@ function parseArgs(argv: string[]): Options {
       case '--fast':
         options.realtime = false;
         break;
+      case '--realtime':
+        options.realtime = true;
+        break;
+      case '--transport': {
+        const value = next();
+        if (value !== 'api' && value !== 'grok-com') {
+          throw new Error(`--transport is api or grok-com, not ${value}`);
+        }
+        options.transport = value;
+        break;
+      }
+      case '--vad-threshold':
+        options.vadThreshold = finiteNumber(arg, next());
+        break;
+      case '--gain-db':
+        options.gainDb = finiteNumber(arg, next());
+        break;
       case '--no-trim':
         options.trimSilence = false;
         break;
@@ -140,12 +194,38 @@ function parseArgs(argv: string[]): Options {
         throw new Error(`unknown argument: ${String(arg)}`);
     }
   }
+  if (options.transport === 'grok-com') {
+    // What the app sends on this transport, unless the run overrides it.
+    options.model ??= 'grok-stt-2-fast';
+    options.vadThreshold ??= GROK_COM_VAD_THRESHOLD;
+  }
   return options;
+}
+
+function finiteNumber(flag: string, raw: string): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value)) throw new Error(`${flag} needs a number, not ${raw}`);
+  return value;
 }
 
 /* ------------------------------------------------------------------ *
  * Auth — read only, never refresh
  * ------------------------------------------------------------------ */
+
+/**
+ * The grok.com `Cookie` header, from the environment only. The app's own
+ * session lives in an Electron cookie partition that needs Electron to open;
+ * reading browser cookie stores is exactly what the app refuses to do.
+ */
+function readGrokComCookie(): string {
+  const cookie = envString('GROK_COM_COOKIE');
+  if (cookie === undefined || cookie.trim().length === 0) {
+    throw new Error(
+      '--transport grok-com needs GROK_COM_COOKIE: the Cookie header of a signed-in grok.com session.',
+    );
+  }
+  return cookie.trim();
+}
 
 interface BearerInfo {
   token: string;
@@ -197,7 +277,10 @@ function readBearer(): BearerInfo {
  * ------------------------------------------------------------------ */
 
 function buildUrl(options: Options): string {
-  const url = new URL(STT_WS_PATH, STT_API_BASE);
+  const url =
+    options.transport === 'grok-com'
+      ? new URL(GROK_COM_STT_WS_PATH, GROK_COM_STT_API_BASE)
+      : new URL(STT_WS_PATH, STT_API_BASE);
   url.protocol = 'wss:';
   url.searchParams.set('sample_rate', String(SAMPLE_RATE_HZ));
   url.searchParams.set('encoding', 'pcm');
@@ -205,6 +288,9 @@ function buildUrl(options: Options): string {
   if (options.language !== null) url.searchParams.set('language', options.language);
   url.searchParams.set('endpointing', String(options.endpointing));
   if (options.model !== null) url.searchParams.set('model', options.model);
+  if (options.vadThreshold !== null) {
+    url.searchParams.set('vad_threshold', String(options.vadThreshold));
+  }
 
   if (options.keyterms.length > 0) {
     //  explicitly leaves this open: "never checked whether the
@@ -251,7 +337,8 @@ async function main(): Promise<void> {
   if (options.wav.length === 0) {
     throw new Error('pass --wav path/to/clip.wav (16 kHz mono PCM16)');
   }
-  const bearer = readBearer();
+  const bearer = options.transport === 'api' ? readBearer() : null;
+  const cookie = options.transport === 'grok-com' ? readGrokComCookie() : null;
 
   const wavPath = resolve(options.wav);
   const parsedWav = parseWav(readFileSync(wavPath), options.wav);
@@ -271,6 +358,9 @@ async function main(): Promise<void> {
   // message. Trim it unless explicitly asked not to.
   let pcm = options.trimSilence ? trimTrailingSilence(wav.pcm, wav.sampleRate) : wav.pcm;
   const trimmedMs = ((wav.pcm.length - pcm.length) / 2 / wav.sampleRate) * 1000;
+  // Plan step 2 (d): does a louder signal recover words the VAD gate drops?
+  const gain = options.gainDb === 0 ? null : applyGain(pcm, options.gainDb);
+  if (gain !== null) pcm = gain.pcm;
   if (options.loops > 1) pcm = Buffer.concat(new Array<Buffer>(options.loops).fill(pcm));
 
   const chunks = chunkPcm(pcm, CHUNK_BYTES);
@@ -282,28 +372,39 @@ async function main(): Promise<void> {
   let openedAt = 0;
   let audioEndAt: number | null = null;
 
-  // Query string only — the Authorization header is never printed.
-  const printableUrl = url.replace(/^wss:\/\/[^?]+/, `wss://api.x.ai${STT_WS_PATH}`);
+  // Query string only — the Authorization and Cookie headers are never printed.
+  const printableUrl = url;
   console.log(`# probe: ${options.label}`);
   console.log(`# url: ${printableUrl}`);
   console.log(
     `# audio: ${options.wav} ${audioSeconds.toFixed(2)}s (${String(chunks.length)} chunks of ${String(CHUNK_BYTES)}B)` +
       (trimmedMs > 0 ? `, trimmed ${trimmedMs.toFixed(0)}ms of trailing silence` : ''),
   );
+  if (gain !== null) {
+    console.log(`# gain: ${String(options.gainDb)} dB, ${String(gain.clipped)} samples clipped`);
+  }
   console.log(
     `# end-of-turn: ${options.end}; pacing: ${options.realtime ? 'realtime' : 'as fast as possible'}`,
   );
-  console.log(`# token expires ${bearer.expiresAt.toISOString()}`);
+  if (bearer !== null) console.log(`# token expires ${bearer.expiresAt.toISOString()}`);
 
-  const socket = new WebSocket(url, {
-    headers: {
-      Authorization: `Bearer ${bearer.token}`,
-      // Attribution only; the connection is fully authorised without them
-      // (`streaming.rs:49-55`).
-      'x-grok-client-identifier': 'grok-dictate-probe',
-      'User-Agent': 'grok-dictate-probe/0.1',
-    },
-  });
+  const headers: Record<string, string> =
+    cookie !== null
+      ? {
+          // As the app's grok.com transport sends them (`src/main/stt/client.ts`).
+          Cookie: cookie,
+          Origin: GROK_COM_ORIGIN,
+          Referer: `${GROK_COM_ORIGIN}/`,
+          'User-Agent': GROK_COM_USER_AGENT,
+        }
+      : {
+          Authorization: `Bearer ${bearer?.token ?? ''}`,
+          // Attribution only; the connection is fully authorised without them
+          // (`streaming.rs:49-55`).
+          'x-grok-client-identifier': 'grok-dictate-probe',
+          'User-Agent': 'grok-dictate-probe/0.1',
+        };
+  const socket = new WebSocket(url, { headers });
 
   const record = (direction: FrameRecord['direction'], raw: string): void => {
     const now = Date.now();
@@ -418,6 +519,10 @@ async function main(): Promise<void> {
     `# end-of-audio → transcript.done:   ${done === undefined ? 'never arrived' : `${String(done.tSinceAudioEnd)}ms`}`,
   );
   console.log(`# session wall-clock: ${((Date.now() - openedAt) / 1000).toFixed(1)}s`);
+  const finals = speechFinalTexts(frames);
+  const words = finals.reduce((n, text) => n + text.split(/\s+/).filter(Boolean).length, 0);
+  // The A/B number: the same take under two settings, compared on this line.
+  console.log(`# speech_final segments: ${String(finals.length)}, words: ${String(words)}`);
 
   // Every distinct field name the server used, so a field the Grok CLI's serde
   // struct would drop cannot go unnoticed (spike 1, ).
@@ -453,6 +558,38 @@ async function main(): Promise<void> {
     'utf8',
   );
   console.log(`# raw frames written to ${outPath}`);
+}
+
+/** Non-empty `speech_final` texts, in order: what the app would commit. */
+function speechFinalTexts(frames: readonly FrameRecord[]): string[] {
+  const texts: string[] = [];
+  for (const frame of frames) {
+    if (frame.direction !== 'recv') continue;
+    try {
+      const parsed = JSON.parse(frame.raw) as { speech_final?: unknown; text?: unknown };
+      if (parsed.speech_final === true && typeof parsed.text === 'string') {
+        const text = parsed.text.trim();
+        if (text.length > 0) texts.push(text);
+      }
+    } catch {
+      /* non-JSON frame */
+    }
+  }
+  return texts;
+}
+
+/** PCM16 LE multiplied by `db`, saturating at full scale. */
+function applyGain(pcm: Buffer, db: number): { pcm: Buffer; clipped: number } {
+  const factor = 10 ** (db / 20);
+  const out = Buffer.alloc(pcm.length - (pcm.length % 2));
+  let clipped = 0;
+  for (let i = 0; i < out.length; i += 2) {
+    const scaled = Math.round(pcm.readInt16LE(i) * factor);
+    const bounded = Math.max(-0x8000, Math.min(0x7fff, scaled));
+    if (bounded !== scaled) clipped++;
+    out.writeInt16LE(bounded, i);
+  }
+  return { pcm: out, clipped };
 }
 
 main().catch((error: unknown) => {
