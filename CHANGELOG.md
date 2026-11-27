@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Dictating with AirPods connected works again, the app stops costing CPU while it sits idle, and fewer words go missing at the edges of a take. Findings and evidence: [docs/analysis-2026-11-27](docs/analysis-2026-11-27/README.md).
+
+### Fixed
+
+- **Dictation with a Bluetooth headset as the system input recorded nothing.** Pinning the built-in microphone (0.6.0) made the capture engine rebuild itself about five times a second, for minutes at a time, idle or not; every hold during such a loop delivered zero audio. The engine now restarts only when the device or its format really changed, ignores the change its own restart causes, and after three restarts in two seconds follows the system input for a minute instead. A restart during a take keeps the audio already captured, and one that fails ends the take with an error instead of recording into a dead microphone.
+- **Idle CPU.** After a cancelled or discarded take the hidden pill kept animating its waveform at 60 fps, which cost the renderer and GPU process roughly a quarter of a core until the next successful dictation. Hiding the pill now unmounts it.
+- **Hands-free takes that started late were thrown away.** The 10 s no-speech check ended any turn the server had not answered yet; it now ends a turn only when the microphone has been silent.
+- **The last word of a take.** Capture keeps listening for up to 120 ms after the stop so audio already in flight is delivered, and 300 ms of silence goes to the server before the end of the stream so it can finish the last word. Neither changes the saved recording.
+- **Preview text no final confirmed was dropped on a successful turn.** It is now kept as an unconfirmed tail in the pill, History and ⌃⌘V, as it already was on an error.
+- **Running the tests, or a second copy of the helper, unmuted a dictation in progress.** The output-mute lock records its owner and is only restored when that owner is gone; a dry-run helper never touches the output.
+- **A hold could stick** when Fn was released while the event tap was briefly off, or while the helper restarted. The release is now recovered.
+- **A dictation cut off by Secure Input could vanish** when Secure Input cleared before the turn finished. It now lands in History and ⌃⌘V.
+- **Fn + Space pressed while the previous dictation was still inserting** started nothing. It now starts hands-free once the insert is done.
+- **`Fn` stayed dead after granting Accessibility** until a relaunch. The helper re-checks every second while the hotkey is not working.
+- **Terminals that accept and discard an Accessibility write** are now pasted into rather than typed into.
+- The "microphone sent no sound" hint only mentions a Bluetooth headset when one was recording, and errors name the service actually used (grok.com or the xAI API).
+- A write to a helper or capture process that is exiting no longer raises an error dialog, and one that crashes right after starting is reported instead of restarting for ever.
+
+### Changed
+
+- **Connecting right after wake.** A network error before the speech service answers is retried for up to 5 s while recording continues.
+- **The Grok CLI login is renewed only when dictation uses it**, never blocks startup unless the token has expired, and pauses while the Mac sleeps.
+- **The sign-in window matches Dictation via.** A grok.com user is no longer asked for an API key at every launch.
+- **One running instance.** A second launch opens Settings instead of starting a second app with its own hotkey.
+- **Settings → Microphone processing** is shown only when the Chromium capture fallback is in use; native capture ignores it.
+- The passkey sign-in's temporary Chrome profile (about 100 MB) is deleted once its cookies are imported, and on sign-out.
+- The log file is written in batches, folds repeated lines, and records a startup timing line. Each take logs counts (words per segment, unconfirmed words, leading digital silence, post-roll), never text.
+- Smaller download: React is no longer packaged twice, Finder/iCloud duplicate files are excluded, and the renderers are minified.
+- `scripts/probe-stt.ts` takes `--vad-threshold`, `--gain-db`, `--transport grok-com` and real-time pacing, for comparing server settings on saved recordings.
+
 ## [0.6.0] — 2026-11-12
 
 Dictating with AirPods no longer ends in silence: the app records from the Mac's own microphone while the headphones keep playing.
