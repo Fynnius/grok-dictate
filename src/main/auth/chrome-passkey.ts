@@ -8,14 +8,19 @@
  * with a dedicated profile, wait for an `sso` / `sso-rw` cookie, then copy
  * grok.com / x.ai cookies into `persist:grok-com`.
  *
+ * The profile is only a vehicle for those cookies, and Chrome fills it with
+ * ~100 MB of caches and model stores. It is deleted once the cookies are
+ * imported, and again on grok.com sign-out in case an earlier run was
+ * interrupted (analysis 2026-11-27, 03 #12).
+ *
  * Never log cookie values.
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import WebSocket from 'ws';
 import type { Logger } from '@shared/logger.js';
@@ -26,6 +31,28 @@ const SIGN_IN_URL = 'https://grok.com/';
 const POLL_MS = 750;
 const TIMEOUT_MS = 10 * 60 * 1000;
 const COOKIE_DOMAINS = ['grok.com', 'x.ai'];
+/** How long to let Chrome shut down before its profile is deleted. */
+const CHROME_EXIT_WAIT_MS = 5_000;
+
+export const CHROME_PROFILE_DIR_NAME = 'grok-com-chrome';
+
+/**
+ * The dedicated profile directory, or `null` if `userDataDir` is not a path
+ * this is willing to delete inside.
+ *
+ * The guard is the point: this path is handed to a recursive `rm`. It must be
+ * exactly one fixed name directly inside an absolute, non-root app data
+ * directory — never a parent, never something an odd `userDataDir` resolved
+ * to.
+ */
+export function chromeProfileDir(userDataDir: string): string | null {
+  if (userDataDir.length === 0 || !isAbsolute(userDataDir)) return null;
+  const parent = resolve(userDataDir);
+  if (parent === dirname(parent)) return null; // the filesystem root
+  const profile = join(parent, CHROME_PROFILE_DIR_NAME);
+  if (dirname(profile) !== parent || basename(profile) !== CHROME_PROFILE_DIR_NAME) return null;
+  return profile;
+}
 
 export const CHROME_CANDIDATES = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -120,6 +147,30 @@ export class ChromePasskeySignIn {
     this.#killChild();
   }
 
+  /**
+   * Delete the dedicated Chrome profile. Never throws; a profile left behind
+   * costs disk, not correctness. Skipped while a sign-in is using it.
+   */
+  async removeProfile(): Promise<void> {
+    if (this.#running !== null) return;
+    await this.#removeProfile();
+  }
+
+  async #removeProfile(): Promise<void> {
+    const profile = chromeProfileDir(this.#userDataDir);
+    if (profile === null) {
+      this.#log.warn('not deleting the Chrome profile: unexpected app data path');
+      return;
+    }
+    if (!existsSync(profile)) return;
+    try {
+      await rm(profile, { recursive: true, force: true });
+      this.#log.info('deleted the passkey Chrome profile');
+    } catch (cause) {
+      this.#log.warn('could not delete the passkey Chrome profile', { err: cause });
+    }
+  }
+
   async #run(): Promise<Result<void>> {
     const binary = findChromeBinary(this.#exists);
     if (binary === null) {
@@ -132,7 +183,10 @@ export class ChromePasskeySignIn {
       );
     }
 
-    const profile = join(this.#userDataDir, 'grok-com-chrome');
+    const profile = chromeProfileDir(this.#userDataDir);
+    if (profile === null) {
+      return err(appError('internal', 'Grok Dictate could not prepare a Chrome profile.', null));
+    }
     await mkdir(profile, { recursive: true });
     const port = await freePort();
     const args = [
@@ -174,6 +228,10 @@ export class ChromePasskeySignIn {
             this.#log.info('imported grok.com session from Chrome', {
               names: records.map((cookie) => cookie.name),
             });
+            // Chrome writes into its profile on the way out; let it finish.
+            this.#killChild();
+            await waitForExit(child, CHROME_EXIT_WAIT_MS);
+            await this.#removeProfile();
             return ok(undefined);
           }
         }
@@ -197,6 +255,19 @@ export class ChromePasskeySignIn {
     if (child === null || child.killed) return;
     child.kill('SIGTERM');
   }
+}
+
+/** Resolves when `child` has exited, or after `ms` regardless. */
+function waitForExit(child: ChildProcess, ms: number): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 }
 
 function freePort(): Promise<number> {

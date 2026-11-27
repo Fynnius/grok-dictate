@@ -43,6 +43,7 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { SttTransport } from '@contracts/config.js';
 import type { AuthStatus, CliAuthStatus } from '@contracts/events.js';
 import type { AuthPort, Bearer } from '@contracts/ports.js';
 import {
@@ -329,6 +330,11 @@ export interface DictateAuthOptions {
   readonly renewer?: GrokCliRenewer;
   /** The `autoRenewLogin` setting, read at each decision so it takes effect at once. */
   readonly autoRenew?: () => boolean;
+  /**
+   * The `sttTransport` setting, read at each decision. Only the xAI API path
+   * reads this login; on grok.com there is nothing to keep alive.
+   */
+  readonly transport?: () => SttTransport;
 }
 
 /**
@@ -348,6 +354,12 @@ const RENEW_WAIT_IN_DICTATION_MS = 6_000;
 
 /** How often to check whether the token is close enough to expiry to renew. */
 const RENEW_CHECK_INTERVAL_MS = 60_000;
+
+/**
+ * After the Mac wakes, wait this long before the one catch-up check, so Wi-Fi
+ * has reassociated and the CLI is not asked to renew over a dead network.
+ */
+const RESUME_CHECK_DELAY_MS = 15_000;
 
 /**
  * Renew this long before expiry.
@@ -397,9 +409,13 @@ export class DictateAuth implements AuthPort {
   readonly #envToken: string | undefined;
   readonly #renewer: GrokCliRenewer | undefined;
   readonly #autoRenew: () => boolean;
+  readonly #transport: () => SttTransport;
   readonly #log: Logger;
   readonly #listeners = new Set<(status: AuthStatus) => void>();
   #renewTimer: NodeJS.Timeout | null = null;
+  #resumeTimer: NodeJS.Timeout | null = null;
+  /** `startAutoRenew` was called and `stopAutoRenew` was not; survives a pause. */
+  #autoRenewOn = false;
 
   constructor(logger: Logger, options: DictateAuthOptions) {
     this.#store = options.store;
@@ -407,6 +423,7 @@ export class DictateAuth implements AuthPort {
     this.#envToken = options.envToken;
     this.#renewer = options.renewer;
     this.#autoRenew = options.autoRenew ?? ((): boolean => true);
+    this.#transport = options.transport ?? ((): SttTransport => 'api');
     this.#log = logger.child('auth');
   }
 
@@ -552,6 +569,44 @@ export class DictateAuth implements AuthPort {
    * when the user is on an API key, which does not expire.
    */
   startAutoRenew(): void {
+    this.#autoRenewOn = true;
+    this.#armRenewTimer();
+  }
+
+  stopAutoRenew(): void {
+    this.#autoRenewOn = false;
+    this.#disarmRenewTimers();
+  }
+
+  /**
+   * The Mac is going to sleep. Stop checking until it wakes properly.
+   *
+   * The interval kept firing in dark wake and Power Nap, where the CLI defers
+   * its refresh and exits having done nothing: a spawn a minute for four or
+   * five minutes, on three nights out of six in one log window.
+   */
+  pauseAutoRenew(): void {
+    this.#disarmRenewTimers();
+  }
+
+  /**
+   * The Mac woke. Resume the minute check, plus one check shortly after wake —
+   * the token may well have expired during the night. A no-op unless
+   * `startAutoRenew` is in force.
+   */
+  resumeAutoRenew(): void {
+    if (!this.#autoRenewOn) return;
+    this.#armRenewTimer();
+    if (this.#resumeTimer !== null) clearTimeout(this.#resumeTimer);
+    const timer = setTimeout(() => {
+      this.#resumeTimer = null;
+      void this.renewIfExpiringSoon();
+    }, RESUME_CHECK_DELAY_MS);
+    timer.unref?.();
+    this.#resumeTimer = timer;
+  }
+
+  #armRenewTimer(): void {
     if (this.#renewTimer !== null) return;
     const timer = setInterval(() => {
       void this.renewIfExpiringSoon();
@@ -560,22 +615,28 @@ export class DictateAuth implements AuthPort {
     this.#renewTimer = timer;
   }
 
-  stopAutoRenew(): void {
-    if (this.#renewTimer === null) return;
-    clearInterval(this.#renewTimer);
+  #disarmRenewTimers(): void {
+    if (this.#renewTimer !== null) clearInterval(this.#renewTimer);
+    if (this.#resumeTimer !== null) clearTimeout(this.#resumeTimer);
     this.#renewTimer = null;
+    this.#resumeTimer = null;
   }
 
   /**
    * One check, awaited.
    *
-   * Public because startup wants to *wait* for it: an app opened after the token
-   * died should renew before it decides whether to put a sign-in window in front
-   * of the user, and the periodic timer's fire-and-forget version would race
-   * that decision.
+   * Public because startup may want to *wait* for it: an app opened after the
+   * token died should renew before it decides whether to put a sign-in window
+   * in front of the user, and the periodic timer's fire-and-forget version
+   * would race that decision.
+   *
+   * Only when dictation actually reads the CLI login: the xAI API transport,
+   * with no API key in front of it. A grok.com user's dictation never touches
+   * that token, and spawning the CLI for it cost ~3 s at every login launch.
    */
   async renewIfExpiringSoon(): Promise<void> {
     if (this.#renewer === undefined || !this.#autoRenew()) return;
+    if (this.#transport() !== 'api') return;
     // An API key never expires, and the CLI login is not what we are using.
     if ((await this.#store.getApiKey()) !== null) return;
     if (this.#envToken !== undefined && this.#envToken.length > 0) return;

@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HelperToApp } from '@contracts/helper-protocol.js';
-import { clearLogSinks, createLogger } from '@shared/logger.js';
+import { addLogSink, clearLogSinks, createLogger } from '@shared/logger.js';
 import { HelperSupervisor, type HelperExitInfo } from './helper-supervisor.js';
 
 /**
@@ -234,6 +234,87 @@ describe('a helper that cannot be started at all', () => {
     // than spinning on a binary that is never coming back.
     await waitFor(() => exits.some((e) => !e.willRestart), 4000);
     expect(exits.filter((e) => e.willRestart)).toHaveLength(2);
+    await supervisor.stop(200);
+  });
+});
+
+describe('a helper that crashes right after it says ready', () => {
+  /** Sends a valid `ready` frame, then dies — the B8 shape. */
+  const CRASH_AFTER_READY = [
+    '-e',
+    `process.stdout.write(JSON.stringify({ v: 1, type: 'ready', version: 'x', caps: [] }) + '\\n');` +
+      'setTimeout(() => process.exit(3), 20);',
+  ];
+
+  function crashLoop(stableUptimeMs: number): {
+    supervisor: HelperSupervisor;
+    exits: HelperExitInfo[];
+    frames: HelperToApp[];
+  } {
+    const supervisor = new HelperSupervisor({
+      spec: { command: process.execPath, args: CRASH_AFTER_READY },
+      logger: createLogger('test'),
+      restartBaseMs: 1,
+      restartMaxMs: 5,
+      maxConsecutiveRestarts: 2,
+      stableUptimeMs,
+      random: () => 1,
+    });
+    const exits: HelperExitInfo[] = [];
+    const frames: HelperToApp[] = [];
+    supervisor.onExit((e) => exits.push(e));
+    supervisor.onFrame((f) => frames.push(f));
+    return { supervisor, exits, frames };
+  }
+
+  it('still reaches the give-up, so the failure is reported', async () => {
+    // A `ready` frame used to reset the counter, so this loop restarted every
+    // ~250 ms for ever and the "could not be restarted" pill never appeared.
+    const { supervisor, exits, frames } = crashLoop(30_000);
+    supervisor.start();
+
+    await waitFor(() => exits.some((e) => !e.willRestart), 8000);
+    expect(frames.filter((f) => f.type === 'ready').length).toBeGreaterThanOrEqual(3);
+    expect(exits.filter((e) => e.willRestart)).toHaveLength(2);
+    await supervisor.stop(200);
+  });
+
+  it('starts a fresh restart curve after a child that stayed up long enough', async () => {
+    // Every child here counts as stable, so no run of deaths is "consecutive".
+    const { supervisor, exits } = crashLoop(0);
+    supervisor.start();
+
+    await waitFor(() => exits.length >= 4, 8000);
+    expect(exits.every((e) => e.willRestart)).toBe(true);
+    await supervisor.stop(200);
+  });
+});
+
+describe('writing to a helper that has closed its stdin', () => {
+  it('logs the EPIPE instead of letting it escape as an uncaught exception', async () => {
+    // A child that is dying (or, here, has closed its end of the pipe) fails
+    // the write asynchronously. Without a listener on `stdin` that `error`
+    // event is an uncaught exception in Electron main (04-bugs B7).
+    const supervisor = new HelperSupervisor({
+      spec: {
+        command: process.execPath,
+        args: ['-e', "require('node:fs').closeSync(0); setTimeout(() => {}, 1000);"],
+      },
+      logger: createLogger('test'),
+      restartBaseMs: 1_000,
+      maxConsecutiveRestarts: 0,
+      random: () => 1,
+    });
+    const warnings: string[] = [];
+    addLogSink((_line, record) => {
+      if (record.level === 'warn') warnings.push(record.msg);
+    });
+    supervisor.start();
+    await new Promise((r) => setTimeout(r, 200));
+    for (let i = 0; i < 20; i++) {
+      supervisor.send({ v: 1, type: 'get_frontmost', id: `x-${String(i)}` });
+    }
+    await waitFor(() => warnings.includes('could not write to the helper; it is exiting'));
     await supervisor.stop(200);
   });
 });

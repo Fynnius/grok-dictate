@@ -418,6 +418,11 @@ export type InvokeRequest =
   | { type: 'start-grok-cli-login' }
   | { type: 'cancel-grok-cli-login' }
   | { type: 'renew-cli-login' }
+  /**
+   * Which microphone path is in use. Settings hides the Chromium-only
+   * "Microphone processing" switch on the native one, where it does nothing.
+   */
+  | { type: 'get-capture-mode' }
   | { type: 'open-external'; url: string };
 
 export interface AppSnapshot {
@@ -437,6 +442,7 @@ export type InvokeResponse =
   | { type: 'auth-status'; status: AuthStatus }
   | { type: 'grok-com-status'; signedIn: boolean }
   | { type: 'cli-status'; status: CliAuthStatus; binaryFound: boolean }
+  | { type: 'capture-mode'; native: boolean }
   | { type: 'ok' }
   | { type: 'error'; error: AppError };
 

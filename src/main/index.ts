@@ -20,7 +20,8 @@
  * whole application, no module singletons, no synthetic IPC events.
  */
 
-import { app, globalShortcut, ipcMain, safeStorage, shell } from 'electron';
+import { accessSync, constants } from 'node:fs';
+import { app, globalShortcut, ipcMain, powerMonitor, safeStorage, shell } from 'electron';
 import {
   INVOKE_CHANNEL,
   RENDERER_TO_MAIN_CHANNEL,
@@ -37,6 +38,7 @@ import { STATS_ROW_CAP, aggregateStats } from '@shared/stats.js';
 import { envString, systemLanguageSubtag } from '@shared/env.js';
 import { parseWav } from '@shared/wav.js';
 import { createAudioSource } from './audio/index.js';
+import { currentCaptureLookupEnvironment, resolveCaptureBinary } from './audio/capture-binary.js';
 import { createAuthProvider } from './auth/index.js';
 import { ChromePasskeySignIn } from './auth/chrome-passkey.js';
 import { GrokComSession, electronGrokComCookieStore } from './auth/grok-com.js';
@@ -72,11 +74,69 @@ addLogSink(consoleSink((line) => process.stdout.write(`${line}\n`)));
 setLogLevel(app.isPackaged ? 'info' : 'debug');
 const log = createLogger('app');
 
+/**
+ * Whether `createAudioSource` picked the native capture binary: the same
+ * lookup and executable check it makes. Settings asks, to hide a switch that
+ * only the Chromium fallback reads.
+ */
+function nativeCaptureInUse(): boolean {
+  const lookup = resolveCaptureBinary(currentCaptureLookupEnvironment());
+  if (!lookup.found) return false;
+  try {
+    accessSync(lookup.path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedExternalUrl(url: string): boolean {
   return url.startsWith('https://console.x.ai/') || url.startsWith('https://docs.x.ai/');
 }
 
+/**
+ * Time-to-ready, as one `startup timing` line per launch (03 #11): each phase
+ * in milliseconds since the process started. Logged when every phase has
+ * happened, or after `STARTUP_TIMING_WAIT_MS` with the missing ones as `null`
+ * — without Accessibility there is no event tap, ever.
+ */
+const STARTUP_PHASES = ['helperReady', 'eventTap', 'hudCreated', 'authReady'] as const;
+const STARTUP_TIMING_WAIT_MS = 15_000;
+
+function startupTimer(): { mark: (phase: (typeof STARTUP_PHASES)[number]) => void } {
+  const marks = new Map<string, number>();
+  let logged = false;
+  const report = (): void => {
+    if (logged) return;
+    logged = true;
+    clearTimeout(timer);
+    log.info(
+      'startup timing',
+      Object.fromEntries(STARTUP_PHASES.map((phase) => [`${phase}Ms`, marks.get(phase) ?? null])),
+    );
+  };
+  const timer = setTimeout(report, STARTUP_TIMING_WAIT_MS);
+  timer.unref();
+  return {
+    mark: (phase) => {
+      if (logged || marks.has(phase)) return;
+      marks.set(phase, Math.round(performance.now()));
+      if (marks.size === STARTUP_PHASES.length) report();
+    },
+  };
+}
+
 function main(): void {
+  // One instance per user. Each instance spawns its own helper and event tap,
+  // so a second copy (`open -n`, a build next to the installed app) turned one
+  // Fn press into two sessions and two inserts, and both wrote the same
+  // history (03 #6). The lock is keyed on the user data directory.
+  if (!app.requestSingleInstanceLock()) {
+    log.info('Grok Dictate is already running; quitting this copy');
+    app.quit();
+    return;
+  }
+
   // Chromium in this window is not Safari; hybrid/QR is the only in-app
   // passkey transport that does not need Apple Associated Domains.
   if (process.platform === 'darwin') {
@@ -93,7 +153,17 @@ function main(): void {
   // A packaged menu-bar app has no terminal, so stdout goes nowhere and the
   // only record of what happened would be gone. See `log-file.ts`.
   const logsDir = app.getPath('logs');
-  addLogSink(fileSink(logsDir));
+  const logFile = fileSink(logsDir);
+  addLogSink(logFile);
+  // The sink buffers for a quarter second; whatever it holds goes to disk
+  // before the process does. Idempotent, so both are safe.
+  app.on('will-quit', () => {
+    logFile.flush();
+  });
+  process.on('exit', () => {
+    logFile.flush();
+  });
+  const startup = startupTimer();
 
   const userDataDir = app.getPath('userData');
   const config = createConfigStore(userDataDir, log);
@@ -114,6 +184,7 @@ function main(): void {
     // touches a refresh token — see the header of `auth/renew.ts`.
     renewer: new GrokCliRenewer({ logger: log }),
     autoRenew: () => config.get().autoRenewLogin,
+    transport: () => config.get().sttTransport,
   });
   const cliLogin = new GrokCliLogin({
     logger: log,
@@ -123,6 +194,13 @@ function main(): void {
     },
   });
   const panels = new PanelWindows(log);
+  // Launching the app again is the user looking for it; a menu-bar app has no
+  // window to bring forward, so show Settings.
+  app.on('second-instance', () => {
+    void panels.open('settings').catch((cause: unknown) => {
+      log.error('could not open a panel', { window: 'settings', err: cause });
+    });
+  });
   const signIn = new SignInWindow(log);
   const grokCom = new GrokComSession(electronGrokComCookieStore(), log);
   const grokComSignIn = new GrokComSignInWindow(grokCom, log);
@@ -137,13 +215,38 @@ function main(): void {
   });
   const sound = createSound(log, () => hud.window);
   const { port: native, supervisor } = createNativeHelper(log);
+  supervisor.onFrame((frame) => {
+    if (frame.type === 'ready') startup.mark('helperReady');
+  });
+  native.onPermissions((permissions) => {
+    if (permissions.hotkeyActive) startup.mark('eventTap');
+  });
   const audio = createAudioSource(log, {
     micProcessing: () => config.get().micProcessing,
     preferBuiltInMic: () => config.get().preferBuiltInMic,
   });
+  const nativeCapture = nativeCaptureInUse();
   const stt = createSttClient(log, auth, grokCom);
   const preview = createHudPreview(hud);
   let signedIn = false;
+  let grokComSignedIn = false;
+  // Registered before `createTray`, whose own listeners on the same events
+  // re-render the menu: listeners run in order, so the tray reads the new value
+  // rather than the one before it.
+  auth.onChange((status) => {
+    signedIn = status.state === 'signed-in';
+  });
+  grokCom.onChange((next) => {
+    grokComSignedIn = next;
+  });
+  /**
+   * Sign-in follows Dictation via. A grok.com user with a session needs no xAI
+   * login, and was shown the API-key window on every launch (03 #4).
+   */
+  const transportSignedIn = (): boolean =>
+    config.get().sttTransport === 'grok-com' ? grokComSignedIn : signedIn;
+  const openTransportSignIn = (): Promise<unknown> =>
+    config.get().sttTransport === 'grok-com' ? grokComSignIn.open() : signIn.open();
   // Late-bound: `createTray` runs before the orchestrator exists, same cycle as
   // `cancelFromEscape`. Both the IPC `copy` message and a History-submenu click
   // reach the pasteboard through this function.
@@ -157,9 +260,16 @@ function main(): void {
     previewHud: (view, delayMs) => {
       preview.show(view, delayMs);
     },
-    getSignedIn: () => signedIn,
-    onAuthChange: (listener) => auth.onChange(() => listener()),
-    openSignIn: () => signIn.open(),
+    getSignedIn: transportSignedIn,
+    onAuthChange: (listener) => {
+      const offAuth = auth.onChange(() => listener());
+      const offGrokCom = grokCom.onChange(() => listener());
+      return () => {
+        offAuth();
+        offGrokCom();
+      };
+    },
+    openSignIn: openTransportSignIn,
     copyText: (text) => copyPlainText(text),
   });
 
@@ -169,7 +279,6 @@ function main(): void {
   };
 
   auth.onChange((status) => {
-    signedIn = status.state === 'signed-in';
     broadcast({ type: 'auth-updated', status });
     if (status.state === 'signed-in') signIn.close();
   });
@@ -469,6 +578,9 @@ function main(): void {
           return { type: 'grok-com-status', signedIn: await grokCom.hasSession() };
         case 'grok-com-sign-out':
           await grokCom.clearSession();
+          // Also deleted after each passkey import; this catches a profile an
+          // interrupted run left behind.
+          await chromePasskey.removeProfile();
           return { type: 'grok-com-status', signedIn: false };
         case 'grok-com-passkey-signin': {
           const result = await chromePasskey.start();
@@ -499,6 +611,8 @@ function main(): void {
             status: await auth.renewCliNow(),
             binaryFound: cliLogin.available,
           };
+        case 'get-capture-mode':
+          return { type: 'capture-mode', native: nativeCapture };
         case 'open-external': {
           if (!isAllowedExternalUrl(request.url)) {
             return {
@@ -519,25 +633,48 @@ function main(): void {
 
   void app.whenReady().then(async () => {
     await hud.create();
+    startup.mark('hudCreated');
     ui.ready();
     // Before deciding whether to put a sign-in window in front of the user:
-    // a token that expired while the app was closed is the CLI's to renew, and
-    // asking it takes about a second. Awaited so the decision below sees the
-    // outcome rather than racing it.
-    await auth.renewIfExpiringSoon();
+    // a token that expired while the app was closed is the CLI's to renew.
+    // That takes 1–5 s, so it is awaited only when the token has actually
+    // expired and the decision below depends on the outcome. A login that is
+    // merely close to expiry renews in the background; it reports through
+    // `auth.onChange` when it is done.
+    if ((await auth.status()).state === 'expired') {
+      await auth.renewIfExpiringSoon();
+    } else {
+      void auth.renewIfExpiringSoon();
+    }
+    // Before `refresh`, whose `onChange` is what re-renders the tray.
+    grokComSignedIn = await grokCom.hasSession();
     const status = await auth.refresh();
+    startup.mark('authReady');
     log.info('grok-dictate ready', {
       helper: native.isReady,
       configIssues: config.loadIssues.length,
       logFile: logFilePath(logsDir),
+      transport: config.get().sttTransport,
       auth: status.state === 'signed-in' ? status.source : status.state,
+      grokCom: grokComSignedIn,
     });
-    if (status.state !== 'signed-in') {
-      await signIn.open();
+    if (!transportSignedIn()) {
+      await openTransportSignIn();
     }
     // From here the token is kept alive in the background, so a dictation should
     // never meet an expired one.
     auth.startAutoRenew();
+  });
+
+  // Asleep, including dark wake and Power Nap, there is nobody to dictate and
+  // the CLI defers its refresh anyway. `resume` is a full wake.
+  void app.whenReady().then(() => {
+    powerMonitor.on('suspend', () => {
+      auth.pauseAutoRenew();
+    });
+    powerMonitor.on('resume', () => {
+      auth.resumeAutoRenew();
+    });
   });
 
   app.on('window-all-closed', () => {

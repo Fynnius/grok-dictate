@@ -68,6 +68,7 @@ export function SettingsView(): React.JSX.Element {
   const [cliLoginWaiting, setCliLoginWaiting] = useState(false);
   const [cliRenewWaiting, setCliRenewWaiting] = useState(false);
   const [grokComSignedIn, setGrokComSignedIn] = useState<boolean | null>(null);
+  const [nativeCapture, setNativeCapture] = useState<boolean | null>(null);
   const [chromePasskeyWaiting, setChromePasskeyWaiting] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [keytermText, setKeytermText] = useState('');
@@ -96,6 +97,9 @@ export function SettingsView(): React.JSX.Element {
     });
     void request({ type: 'get-grok-com-status' }, 'grok-com-status').then((outcome) => {
       if (outcome.ok) setGrokComSignedIn(outcome.value.signedIn);
+    });
+    void request({ type: 'get-capture-mode' }, 'capture-mode').then((outcome) => {
+      if (outcome.ok) setNativeCapture(outcome.value.native);
     });
     // The tray can change language and audio cues behind this window's back.
     return api.on((message) => {
@@ -314,7 +318,7 @@ export function SettingsView(): React.JSX.Element {
           <div className="card-row">
             <span className="row-label">
               Keep the Grok CLI login signed in
-              <InfoTip text="A Grok CLI login lasts a few hours. Rather than failing a dictation and asking you to run `grok` yourself, Grok Dictate runs `grok models` in the background shortly before the token expires and lets the CLI renew its own login. It never handles the token itself. Does nothing if you signed in with an xAI API key, which does not expire." />
+              <InfoTip text="A Grok CLI login lasts a few hours. Rather than failing a dictation and asking you to run `grok` yourself, Grok Dictate runs `grok models` in the background shortly before the token expires and lets the CLI renew its own login. It never handles the token itself. Does nothing if you signed in with an xAI API key, which does not expire, or while Dictation via is grok.com." />
             </span>
             <Switch
               checked={config.autoRenewLogin}
@@ -451,17 +455,20 @@ export function SettingsView(): React.JSX.Element {
               ariaLabel="Repair the joins between transcript segments"
             />
           </div>
-          <div className="card-row">
-            <span className="row-label">
-              Microphone processing
-              <InfoTip text="Chromium echo cancellation, noise suppression and auto-gain. Tuned for phone calls, not dictation. Off by default. Has no effect when the app is using native capture." />
-            </span>
-            <Switch
-              checked={config.micProcessing}
-              onChange={(next) => save({ micProcessing: next })}
-              ariaLabel="Microphone echo cancellation and noise suppression"
-            />
-          </div>
+          {/* Chromium-only: native capture records raw PCM and never reads it. */}
+          {nativeCapture === false ? (
+            <div className="card-row">
+              <span className="row-label">
+                Microphone processing
+                <InfoTip text="Chromium echo cancellation, noise suppression and auto-gain. Tuned for phone calls, not dictation. Off by default. Shown because the native capture helper was not found and the app is recording through Chromium." />
+              </span>
+              <Switch
+                checked={config.micProcessing}
+                onChange={(next) => save({ micProcessing: next })}
+                ariaLabel="Microphone echo cancellation and noise suppression"
+              />
+            </div>
+          ) : null}
           <div className="card-row">
             <span className="row-label">
               Use the Mac’s microphone with Bluetooth headphones
