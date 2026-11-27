@@ -57,6 +57,8 @@ export default defineConfig({
     resolve: { alias },
     plugins: [react()],
     build: {
+      // electron-vite leaves renderer bundles unminified; React alone was 567 KB.
+      minify: true,
       rolldownOptions: { input: rendererEntries },
     },
   },

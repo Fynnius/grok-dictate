@@ -24,7 +24,16 @@ files:
   # `tsc` keeps its incremental build info in out/ (tsconfig.*.json). It lists
   # every source and test path and is no part of the app.
   - '!out/*.tsbuildinfo'
+  # Finder and iCloud Drive duplicates (`index 3.js`, `package 2.json`). A
+  # checkout in an iCloud-synced folder grows them in node_modules, and one
+  # release carried 944 of them, 14 MB.
+  - '!**/* [0-9].*'
+  - '!**/* [0-9]'
   - package.json
+
+# The UI is English only; the other Chromium locale packs were 47 MB.
+electronLanguages:
+  - en
 
 # The Swift binaries. Lookup checks `process.resourcesPath` second, after the
 # `GROK_DICTATE_HELPER` / `GROK_DICTATE_CAPTURE` override and before the
