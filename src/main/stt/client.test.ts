@@ -348,6 +348,40 @@ describe('transcript semantics (pipeline.rs:273-279)', () => {
     expect(complete?.fields).toMatchObject({ durationSec: 12.865, paddingSec: 0.3, sentSec: 0 });
   });
 
+  it('logs word counts and segment timing per final, and totals at done — never text', async () => {
+    const { turn, handlers } = start();
+    await waitFor(() => handlers.ready > 0);
+    server.partial({ text: 'eins zwei', language: 'de' });
+    server.partial({ text: 'eins zwei drei', language: 'de' });
+    server.partial({ text: 'Eins, zwei.', speechFinal: true, language: 'de' });
+    server.partial({ text: 'vier fünf sechs', language: 'de' });
+    server.partial({ text: 'Vier fünf sechs sieben.', speechFinal: true, language: 'de' });
+    server.partial({ text: 'acht neun', language: 'de' }); // no final will cover this
+    await waitFor(() => handlers.interim.length === 4);
+    turn.finish();
+    await waitFor(() => server.text.length === 1);
+    server.done(4);
+    await waitFor(() => handlers.dones.length === 1);
+
+    const finals = records.filter((r) => r.msg === 'final').map((r) => r.fields);
+    expect(finals).toEqual([
+      expect.objectContaining({
+        index: 1,
+        words: 2,
+        interimWords: 3,
+        startSec: 0,
+        durationSec: 5.5,
+      }),
+      expect.objectContaining({ index: 2, words: 4, interimWords: 3 }),
+    ]);
+    const complete = records.find((r) => r.msg === 'turn complete');
+    expect(complete?.fields).toMatchObject({ finals: 2, words: 6, uncoveredInterimWords: 2 });
+
+    for (const line of lines) {
+      expect(line).not.toMatch(/zwei|sieben|neun/);
+    }
+  });
+
   it('survives unknown and unparseable frames', async () => {
     const { handlers } = start();
     await waitFor(() => handlers.ready > 0);

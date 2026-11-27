@@ -269,6 +269,9 @@ class SttTurnImpl implements SttTurn {
   #bytesSent = 0;
   #paddingBytesSent = 0;
   #finalCount = 0;
+  #wordCount = 0;
+  /** Words in the preview of the segment that no `speech_final` has covered yet. */
+  #interimWords = 0;
   /**
    * Loudest 100 ms chunk RMS so far: the measure the state machine keeps as
    * `peakLevel`, so both sides call the same take silent. The sample peak and
@@ -687,10 +690,12 @@ class SttTurnImpl implements SttTurn {
         // (docs/spike-results.md) and deliberately do not count.
         this.#clear('noSpeech');
         if (update.kind === 'interim') {
+          this.#interimWords = countWords(update.text);
           this.#handlers.onInterim(update.text);
           return;
         }
         this.#finalCount++;
+        this.#onFinalDiagnostics(update.text, frame.startSec, frame.durationSec);
         this.#handlers.onFinal(update.text);
         return;
       }
@@ -721,6 +726,27 @@ class SttTurnImpl implements SttTurn {
         this.#log.warn('unparseable server frame', { reason: frame.reason });
         return;
     }
+  }
+
+  /**
+   * Counts and timings only, never text (docs/analysis-2026-11-27/02, plan
+   * step 1). Words per final against the server's segment timing is how a
+   * dropped stretch of speech shows up in a log, and the preview's word count
+   * just before the final shows whether the re-transcription came back
+   * shorter than what the user saw.
+   */
+  #onFinalDiagnostics(text: string, startSec: number | null, durationSec: number | null): void {
+    const words = countWords(text);
+    this.#wordCount += words;
+    this.#log.info('final', {
+      sessionId: this.#options.sessionId,
+      index: this.#finalCount,
+      words,
+      interimWords: this.#interimWords,
+      startSec,
+      durationSec,
+    });
+    this.#interimWords = 0;
   }
 
   #onCreated(): void {
@@ -887,6 +913,10 @@ class SttTurnImpl implements SttTurn {
       durationSec,
       paddingSec,
       finals: this.#finalCount,
+      words: this.#wordCount,
+      // Preview words after the last final: text the user saw that no final
+      // covers, which the state machine drops on a successful turn (F5).
+      uncoveredInterimWords: this.#interimWords,
       sentSec: Number((this.#bytesSent / BYTES_PER_SECOND).toFixed(2)),
       language: this.#detectedLanguage,
       wallMs: this.#deps.now() - this.#startedAt,
@@ -1043,6 +1073,12 @@ function grokComConnectHeaders(cookieHeader: string): Record<string, string> {
     Referer: `${GROK_COM_ORIGIN}/`,
     'User-Agent': GROK_COM_USER_AGENT,
   };
+}
+
+/** Whitespace-separated words. A count for the log; the text itself never is. */
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed.length === 0 ? 0 : trimmed.split(/\s+/).length;
 }
 
 function rawToString(data: RawData): string {
