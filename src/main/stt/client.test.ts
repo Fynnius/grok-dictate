@@ -14,6 +14,8 @@
  *   - the token never reaches a log.
  */
 
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type {
   AuthPort,
@@ -273,9 +275,82 @@ describe('connect-time PCM buffering', () => {
     await waitFor(() => server.text.length > 0);
 
     // Audio first, then `audio.done` — the other order ends the turn on nothing.
-    expect(server.messages.map((m) => m.kind)).toEqual(['binary', 'text']);
+    // The three chunks between them are the end-of-turn padding.
+    expect(server.messages.map((m) => m.kind)).toEqual([
+      'binary',
+      'binary',
+      'binary',
+      'binary',
+      'text',
+    ]);
+    expect(server.binary[0]?.[0]).toBe(7);
     expect(server.text[0]).toBe('{"type":"audio.done"}');
     expect(handlers.errors).toHaveLength(0);
+  });
+});
+
+describe('connect-phase network errors (03 #5)', () => {
+  /** A loopback port with nothing listening on it: connects fail ECONNREFUSED. */
+  async function deadPort(): Promise<number> {
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    return port;
+  }
+
+  it('retries while the network comes back, and loses none of the buffered audio', async () => {
+    // The first press after opening the lid: nothing answers yet, the user is
+    // already talking. Before, this ended the turn ~50 ms after Fn.
+    const port = await deadPort();
+    const { turn, handlers } = start({}, { apiBase: `http://127.0.0.1:${String(port)}` });
+    turn.sendPcm(pcm(1));
+    await waitFor(() => records.some((r) => r.msg.includes('retrying')), 3000);
+    turn.sendPcm(pcm(2));
+
+    const late = await FakeSttServer.start(port);
+    try {
+      await waitFor(() => handlers.ready > 0, 5000);
+      turn.sendPcm(pcm(3));
+      await waitFor(() => late.binary.length === 3);
+      expect(late.binary.map((b) => b[0])).toEqual([1, 2, 3]);
+      expect(handlers.errors).toHaveLength(0);
+      const retry = records.find((r) => r.msg.includes('retrying'));
+      expect(retry?.fields).toMatchObject({ code: 'ECONNREFUSED', retry: 1 });
+    } finally {
+      turn.abort();
+      await late.stop();
+    }
+  });
+
+  it('reports the error once the retry budget is spent', async () => {
+    const port = await deadPort();
+    const { handlers } = start(
+      {},
+      { apiBase: `http://127.0.0.1:${String(port)}`, timeouts: { connectRetryMs: 400 } },
+    );
+    await waitFor(() => handlers.errors.length === 1, 3000);
+    expect(handlers.errors[0]?.code).toBe('stt_connect');
+    expect(handlers.errors[0]?.message).toContain('could not reach');
+    expect(records.filter((r) => r.msg.includes('retrying')).length).toBeGreaterThan(0);
+    const failed = records.find((r) => r.msg === 'turn failed');
+    expect(failed?.fields?.['networkRetries']).toBeGreaterThan(0);
+  });
+
+  it('reports a connect that never succeeds by the finish timeout as unreachable, not as silence', async () => {
+    const port = await deadPort();
+    const { turn, handlers } = start(
+      {},
+      {
+        apiBase: `http://127.0.0.1:${String(port)}`,
+        timeouts: { connectRetryMs: 60_000, finishMs: 300 },
+      },
+    );
+    turn.sendPcm(pcm(1));
+    turn.finish();
+    await waitFor(() => handlers.errors.length === 1, 3000);
+    expect(handlers.errors[0]?.code).toBe('stt_connect');
+    expect(handlers.dones).toHaveLength(0);
   });
 });
 
@@ -332,8 +407,46 @@ describe('transcript semantics (pipeline.rs:273-279)', () => {
     await waitFor(() => server.text.length > 0);
     server.done(12.865);
     await waitFor(() => handlers.dones.length === 1);
-    expect(handlers.dones).toEqual([12.865]);
+    // Less the 300 ms of padding the client added, which the server counts.
+    expect(handlers.dones).toEqual([12.565]);
     expect(handlers.errors).toHaveLength(0);
+
+    const complete = records.find((r) => r.msg === 'turn complete');
+    expect(complete?.fields).toMatchObject({ durationSec: 12.865, paddingSec: 0.3, sentSec: 0 });
+  });
+
+  it('logs word counts and segment timing per final, and totals at done — never text', async () => {
+    const { turn, handlers } = start();
+    await waitFor(() => handlers.ready > 0);
+    server.partial({ text: 'eins zwei', language: 'de' });
+    server.partial({ text: 'eins zwei drei', language: 'de' });
+    server.partial({ text: 'Eins, zwei.', speechFinal: true, language: 'de' });
+    server.partial({ text: 'vier fünf sechs', language: 'de' });
+    server.partial({ text: 'Vier fünf sechs sieben.', speechFinal: true, language: 'de' });
+    server.partial({ text: 'acht neun', language: 'de' }); // no final will cover this
+    await waitFor(() => handlers.interim.length === 4);
+    turn.finish();
+    await waitFor(() => server.text.length === 1);
+    server.done(4);
+    await waitFor(() => handlers.dones.length === 1);
+
+    const finals = records.filter((r) => r.msg === 'final').map((r) => r.fields);
+    expect(finals).toEqual([
+      expect.objectContaining({
+        index: 1,
+        words: 2,
+        interimWords: 3,
+        startSec: 0,
+        durationSec: 5.5,
+      }),
+      expect.objectContaining({ index: 2, words: 4, interimWords: 3 }),
+    ]);
+    const complete = records.find((r) => r.msg === 'turn complete');
+    expect(complete?.fields).toMatchObject({ finals: 2, words: 6, uncoveredInterimWords: 2 });
+
+    for (const line of lines) {
+      expect(line).not.toMatch(/zwei|sieben|neun/);
+    }
   });
 
   it('survives unknown and unparseable frames', async () => {
@@ -365,6 +478,39 @@ describe('end of turn', () => {
     turn.finish();
     await waitFor(() => server.text.length === 1);
     expect(server.text[0]).toBe('{"type":"audio.done"}');
+  });
+
+  it('pads the end of the audio with 300 ms of whole zero chunks before audio.done (F7)', async () => {
+    const { turn, handlers } = start();
+    await waitFor(() => handlers.ready > 0);
+    turn.sendPcm(pcm(5));
+    turn.finish();
+    await waitFor(() => server.text.length === 1);
+
+    expect(server.messages.map((m) => m.kind)).toEqual([
+      'binary',
+      'binary',
+      'binary',
+      'binary',
+      'text',
+    ]);
+    const padding = server.binary.slice(1);
+    expect(padding.every((b) => b.byteLength === CHUNK_BYTES)).toBe(true);
+    expect(padding.every((b) => b.every((byte) => byte === 0))).toBe(true);
+  });
+
+  it('keeps sentSec to the captured audio and reports the padding beside it', async () => {
+    const { turn, handlers } = start();
+    await waitFor(() => handlers.ready > 0);
+    for (let i = 0; i < 10; i++) turn.sendPcm(pcm(5)); // 1.0 s captured
+    turn.finish();
+    await waitFor(() => server.text.length === 1);
+    server.done(1.3);
+    await waitFor(() => handlers.dones.length === 1);
+
+    expect(handlers.dones).toEqual([1]);
+    const complete = records.find((r) => r.msg === 'turn complete');
+    expect(complete?.fields).toMatchObject({ durationSec: 1.3, paddingSec: 0.3, sentSec: 1 });
   });
 
   it('sends finalize when configured, and ends the turn on the guard timer', async () => {
@@ -409,6 +555,22 @@ describe('end of turn', () => {
     await waitFor(() => handlers.dones.length === 1);
     expect(handlers.dones).toEqual([null]);
     expect(handlers.errors).toHaveLength(0);
+  });
+
+  it('names the transport in its errors: grok.com or the xAI API (03 #9)', async () => {
+    const api = start();
+    await waitFor(() => api.handlers.ready > 0);
+    server.reset();
+    await waitFor(() => api.handlers.errors.length === 1);
+    expect(api.handlers.errors[0]?.message).toBe(
+      'The connection to the xAI API dropped mid-sentence.',
+    );
+
+    const web = start({ model: 'grok-stt-2-fast' }, { grokCom: staticGrokCom('sso-rw=x') });
+    await waitFor(() => web.handlers.ready > 0);
+    server.serverError('busy');
+    await waitFor(() => web.handlers.errors.length === 1);
+    expect(web.handlers.errors[0]?.message).toBe('grok.com reported an error: busy');
   });
 
   it('reports a drop that happens mid-utterance, which is not benign', async () => {
@@ -642,6 +804,50 @@ describe('the no-speech watchdog (pipeline.rs:198-209)', () => {
     await waitFor(() => handlers.errors.length === 1, 3000);
     expect(handlers.errors[0]?.code).toBe('stt_no_speech');
     expect(handlers.errors[0]?.hint).toContain('Microphone');
+  });
+
+  it('fires on digital silence, and logs the level as numbers', async () => {
+    // A denied grant or a wedged Bluetooth input delivers exact zeros.
+    const { turn, handlers } = start({}, { timeouts: { noSpeechMs: 150 } });
+    await waitFor(() => handlers.ready > 0);
+    turn.sendPcm(pcm(0));
+    turn.sendPcm(pcm(0));
+    await waitFor(() => handlers.errors.length === 1, 3000);
+
+    expect(handlers.errors[0]?.code).toBe('stt_no_speech');
+    expect(handlers.errors[0]?.message).toContain('no sound');
+    const warning = records.find((r) => r.msg.includes('microphone sent no sound'));
+    expect(warning?.fields).toMatchObject({ peakLevel: 0, peak: 0, rms: 0, capturedSec: 0.2 });
+  });
+
+  it('keeps a turn whose microphone has sound (F2: 7 of ~100 real dictations died here)', async () => {
+    // A hands-free user who pauses before speaking, or speaks softly, can wait
+    // ten seconds for a first partial. Killing that turn threw the take away.
+    const { turn, handlers } = start({}, { timeouts: { noSpeechMs: 120 } });
+    await waitFor(() => handlers.ready > 0);
+    turn.sendPcm(pcm(0));
+    turn.sendPcm(pcm(1)); // ~-42 dBFS room tone: well above the silent floor
+    await waitFor(() => records.some((r) => r.msg.includes('keeping the turn')), 3000);
+
+    expect(handlers.errors).toHaveLength(0);
+    server.partial({ text: 'endlich', speechFinal: true, language: 'de' });
+    await waitFor(() => handlers.finals.length === 1);
+    turn.finish();
+    await waitFor(() => server.text.length > 0);
+    server.done(1);
+    await waitFor(() => handlers.dones.length === 1);
+    expect(handlers.errors).toHaveLength(0);
+  });
+
+  it('counts audio buffered before the session exists', async () => {
+    // The level is measured on the way in, not on the way out: a slow
+    // handshake must not make a live microphone look silent.
+    server.autoCreate = false;
+    const { turn, handlers } = start({}, { timeouts: { noSpeechMs: 150 } });
+    await server.waitForConnections(1);
+    turn.sendPcm(pcm(1));
+    await waitFor(() => records.some((r) => r.msg.includes('keeping the turn')), 3000);
+    expect(handlers.errors).toHaveLength(0);
   });
 
   it('is disarmed by the first real transcript, not by an empty one', async () => {

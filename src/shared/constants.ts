@@ -24,6 +24,12 @@ export const GROK_COM_STT_WS_PATH = '/ws/v1/stt';
 export const GROK_COM_PARTITION = 'persist:grok-com';
 /** Website `web_streaming_dictation_config.vad_threshold`. */
 export const GROK_COM_VAD_THRESHOLD = 0.3;
+/**
+ * grok.com's Cloudflare edge 401s `grok-dictate/0.1`. Chromium/Electron-like
+ * is what composer dictate sends.
+ */
+export const GROK_COM_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 /**
  * 16 kHz mono PCM16. `config.rs:36-48` (`sample_rate = 16000`).
@@ -53,19 +59,53 @@ export const BYTES_PER_SECOND = SAMPLE_RATE_HZ * CHANNELS * BYTES_PER_SAMPLE;
 export const BACKLOG_MAX_CHUNKS = 1024;
 
 /**
- * How long a session may run without any transcript before teardown.
- * `pipeline.rs:198` (`NO_SPEECH_TIMEOUT = 10s`). Disarmed by the first
- * transcript, so long dictation with pauses is unaffected. It exists because
- * "macOS may return silence instead of an error" when mic permission is denied
- * (`pipeline.rs:200-209`).
+ * How long a session may run without any transcript before the STT client
+ * looks at the microphone level. `pipeline.rs:198` (`NO_SPEECH_TIMEOUT = 10s`).
+ * Disarmed by the first transcript, so long dictation with pauses is
+ * unaffected. It exists because "macOS may return silence instead of an error"
+ * when mic permission is denied (`pipeline.rs:200-209`).
+ *
+ * It ends the turn **only if the audio so far is silent** (`SILENT_PEAK`). The
+ * Rust original fired on time alone, and that killed 7 of ~100 real hands-free
+ * dictations with 9.8 s of sound already sent: a user who pauses before
+ * speaking, or speaks softly, can wait that long for a first partial
+ * (docs/analysis-2026-11-27/02-audio-truncation.md, F2).
  */
 export const NO_SPEECH_TIMEOUT_MS = 10_000;
+
+/**
+ * Below this loudest-chunk RMS (normalised 0..1, one value per 100 ms chunk),
+ * nothing reached the microphone that could have been speech. A muted or
+ * permission-denied device, or a Bluetooth headset whose hands-free link never
+ * came up, delivers exact digital silence (0.0); an open microphone in a quiet
+ * room reports room tone well above this. −54 dBFS sits between them.
+ *
+ * The same value and the same measure as `SILENT_PEAK` in
+ * `src/main/state/machine.ts`, which picks the no-speech copy from the
+ * `LEVEL` events — the RMS the capture helper computes for each chunk.
+ */
+export const SILENT_PEAK = 0.002;
 
 /** `streaming.rs:63-68` — 15 s on the WebSocket connect. */
 export const STT_CONNECT_TIMEOUT_MS = 15_000;
 
 /** `streaming.rs:154` — 10 s waiting for `transcript.created` after connect. */
 export const STT_READY_TIMEOUT_MS = 10_000;
+
+/**
+ * Silence appended after the last captured chunk, before `audio.done`.
+ *
+ * Without it the stream ends on the last sample the microphone delivered, often
+ * mid-word, and the server's VAD and decoder have nothing to settle on: the
+ * last word is the one most often clipped or dropped. Trailing padding is
+ * standard practice for streaming ASR (docs/analysis-2026-11-27/02, F7).
+ * 300 ms is three whole chunks, so the 3,200-byte chunking is kept.
+ *
+ * Sent by the STT client only. The captured audio (history WAV, Retry buffer)
+ * never contains it, and the client reports `transcript.done`'s duration with
+ * the padding taken back out.
+ */
+export const END_OF_TURN_PADDING_MS = 300;
 
 /**
  * Silence, in ms, before the server declares end of utterance.

@@ -8,6 +8,7 @@ function partial(fields: Partial<Extract<ServerFrame, { kind: 'partial' }>>) {
     isFinal: false,
     speechFinal: false,
     language: null,
+    startSec: null,
     durationSec: null,
     ...fields,
   };
@@ -31,6 +32,7 @@ describe('parseServerFrame', () => {
     expect(frame).toEqual(
       partial({
         text: 'Hello there, this is a test. Please confirm the details.',
+        startSec: 0,
         durationSec: 5.5,
         language: 'de',
       }),

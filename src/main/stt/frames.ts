@@ -75,6 +75,8 @@ const PartialSchema = z.object({
   speech_final: z.boolean().optional(),
   /** Spike 1. The whole of the app's language detection. */
   language: z.string().optional(),
+  /** Segment timing in audio seconds. Diagnostics only (counts, never text). */
+  start: z.number().nullish(),
   duration: z.number().nullish(),
 });
 
@@ -108,6 +110,7 @@ export type ServerFrame =
       readonly isFinal: boolean;
       readonly speechFinal: boolean;
       readonly language: string | null;
+      readonly startSec: number | null;
       readonly durationSec: number | null;
     }
   | { readonly kind: 'done'; readonly durationSec: number | null }
@@ -142,6 +145,7 @@ export function parseServerFrame(raw: string): ServerFrame {
         isFinal: parsed.data.is_final ?? false,
         speechFinal: parsed.data.speech_final ?? false,
         language: parsed.data.language ?? null,
+        startSec: parsed.data.start ?? null,
         durationSec: parsed.data.duration ?? null,
       };
     }
@@ -157,7 +161,7 @@ export function parseServerFrame(raw: string): ServerFrame {
         message:
           parsed.success && parsed.data.message !== undefined && parsed.data.message.length > 0
             ? parsed.data.message
-            : 'the xAI speech service reported an error with no message',
+            : 'no message was given',
       };
     }
     default:

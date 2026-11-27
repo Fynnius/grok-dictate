@@ -53,9 +53,16 @@ import type {
 } from '@contracts/ports.js';
 import {
   BACKLOG_MAX_CHUNKS,
+  BYTES_PER_SAMPLE,
   BYTES_PER_SECOND,
+  CHUNK_BYTES,
+  CHUNK_DURATION_MS,
+  END_OF_TURN_PADDING_MS,
   GROK_COM_ORIGIN,
+  GROK_COM_USER_AGENT,
   NO_SPEECH_TIMEOUT_MS,
+  SAMPLE_RATE_HZ,
+  SILENT_PEAK,
   STT_API_BASE,
   STT_CONNECT_TIMEOUT_MS,
   STT_READY_TIMEOUT_MS,
@@ -63,6 +70,7 @@ import {
 import { backoffDelayMs } from '@shared/backoff.js';
 import type { Logger } from '@shared/logger.js';
 import { appError, type AppError } from '@shared/result.js';
+import { pcmPeakRms } from '@shared/silence-gate.js';
 import { TranscriptAccumulator, parseServerFrame } from './frames.js';
 import { errorFromSttHandshake } from './handshake.js';
 import { buildSttUrl, checkTransportSecurity, selectKeyterms, sttUrlOptions } from './url.js';
@@ -84,11 +92,34 @@ const RATE_LIMIT_MAX_MS = 8_000;
 const RATE_LIMIT_MAX_RETRIES = 3;
 
 /**
- * grok.com's Cloudflare edge 401s `grok-dictate/0.1`. Chromium/Electron-like
- * is what composer dictate sends.
+ * Connect-phase network errors (docs/analysis-2026-11-27/03, #5).
+ *
+ * The first press after opening the lid typically lands while Wi-Fi is still
+ * associating: DNS fails (`ENOTFOUND`, `EAI_AGAIN`) or there is no route yet
+ * (`ENETUNREACH`, `EHOSTUNREACH`) about 50 ms after Fn, and the turn used to
+ * end right there while the user kept talking. Before `transcript.created`
+ * nothing has reached the server and the backlog keeps buffering, so a retry
+ * loses no audio. These codes are retried for up to `connectRetryMs`: 5 s is
+ * long enough for a network that is coming back, and short enough that a Mac
+ * that really is offline is told so while the user is still looking. Then the
+ * error surfaces exactly as before, and the state machine salvages the
+ * captured audio for Retry.
+ *
+ * Full jitter from `src/shared/backoff.ts`, with a floor so an instant DNS
+ * failure cannot spin the loop.
  */
-const GROK_COM_USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const RETRYABLE_NETWORK_CODES: readonly string[] = [
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ECONNREFUSED',
+  'ECONNRESET',
+];
+const CONNECT_RETRY_BUDGET_MS = 5_000;
+const NETWORK_RETRY_BASE_MS = 250;
+const NETWORK_RETRY_MAX_MS = 1_000;
+const NETWORK_RETRY_MIN_MS = 100;
 
 /**
  * How long to wait after ending the turn before giving up on `transcript.done`.
@@ -165,7 +196,7 @@ type TimerName = 'ready' | 'noSpeech' | 'finish' | 'retry';
  * runs. Production always uses the constants, which carry their own citations.
  */
 export interface SttTimeouts {
-  /** `pipeline.rs:198` — 10 s, disarmed by the first transcript. */
+  /** `pipeline.rs:198` — 10 s, disarmed by the first transcript; fatal only on silence. */
   readonly noSpeechMs: number;
   /** `streaming.rs:154` — 10 s waiting for `transcript.created`. */
   readonly readyMs: number;
@@ -177,6 +208,8 @@ export interface SttTimeouts {
   readonly livenessMs: number;
   /** The same, tightened once the turn has ended. */
   readonly finishLivenessMs: number;
+  /** How long connect-phase network errors are retried before they are reported. */
+  readonly connectRetryMs: number;
 }
 
 export const DEFAULT_TIMEOUTS: SttTimeouts = {
@@ -186,6 +219,7 @@ export const DEFAULT_TIMEOUTS: SttTimeouts = {
   finishMs: FINISH_TIMEOUT_MS,
   livenessMs: LIVENESS_TIMEOUT_MS,
   finishLivenessMs: FINISH_LIVENESS_TIMEOUT_MS,
+  connectRetryMs: CONNECT_RETRY_BUDGET_MS,
 };
 
 export interface SttClientOptions {
@@ -234,6 +268,20 @@ interface TurnDeps {
   readonly timeouts: SttTimeouts;
 }
 
+/**
+ * The transport as the user knows it, in error copy. "The xAI speech service"
+ * was wrong on the grok.com path, where most dictation happens (03 #9).
+ */
+interface ServiceName {
+  /** Starts a sentence. */
+  readonly subject: string;
+  /** Inside one. */
+  readonly object: string;
+}
+
+const GROK_COM_SERVICE: ServiceName = { subject: 'grok.com', object: 'grok.com' };
+const XAI_API_SERVICE: ServiceName = { subject: 'The xAI API', object: 'the xAI API' };
+
 type SttConnectAuth =
   | { readonly kind: 'bearer'; readonly bearer: Bearer }
   | { readonly kind: 'grok-com'; readonly cookieHeader: string };
@@ -246,6 +294,8 @@ class SttTurnImpl implements SttTurn {
   readonly #accumulator = new TranscriptAccumulator();
   readonly #timers = new Map<TimerName, NodeJS.Timeout>();
   readonly #startedAt: number;
+  /** Who the user is talking to, for error copy (03 #9): grok.com or the xAI API. */
+  readonly #service: ServiceName;
 
   #socket: WebSocket | null = null;
   /** PCM captured before `transcript.created`. */
@@ -258,8 +308,27 @@ class SttTurnImpl implements SttTurn {
   #doneEmitted = false;
   #detectedLanguage: string | null = null;
   #attempt = 0;
+  /** Kept so a connect-phase network retry can reconnect without asking again. */
+  #auth: SttConnectAuth | null = null;
+  #networkRetries = 0;
+  /** When this turn's first connect-phase network error arrived. */
+  #networkFailedAt: number | null = null;
+  /** Captured audio sent. The end-of-turn padding is counted apart from it. */
   #bytesSent = 0;
+  #paddingBytesSent = 0;
   #finalCount = 0;
+  #wordCount = 0;
+  /** Words in the preview of the segment that no `speech_final` has covered yet. */
+  #interimWords = 0;
+  /**
+   * Loudest 100 ms chunk RMS so far: the measure the state machine keeps as
+   * `peakLevel`, so both sides call the same take silent. The sample peak and
+   * the RMS of the whole take are for the log.
+   */
+  #peakLevel = 0;
+  #peakSample = 0;
+  #sumSquares = 0;
+  #samples = 0;
   #openedAt: number | null = null;
   /** Any inbound frame — message or pong. The liveness clock. */
   #lastInboundAt = 0;
@@ -273,19 +342,16 @@ class SttTurnImpl implements SttTurn {
     this.#log = deps.logger.child('stt');
     this.#startedAt = deps.now();
     this.#livenessTimeoutMs = deps.timeouts.livenessMs;
+    this.#service = isGrokComSttModel(resolveWireSttModel(options.model ?? DEFAULT_STT_MODEL))
+      ? GROK_COM_SERVICE
+      : XAI_API_SERVICE;
 
     // `pipeline.rs:198-209` — 10 s, disarmed by the first transcript. It exists
     // because "macOS may return silence instead of an error" when microphone
-    // permission is denied, which is otherwise indistinguishable from a user
-    // who simply has not started talking.
+    // permission is denied. That silence is digital zeros, which the level of
+    // the audio tells apart from a user who has not started talking yet.
     this.#arm('noSpeech', deps.timeouts.noSpeechMs, () => {
-      this.#fail(
-        appError(
-          'stt_no_speech',
-          `No speech reached the xAI speech service in ${String(Math.round(deps.timeouts.noSpeechMs / 1000))} seconds.`,
-          'Check that the right input device is selected and not muted, and that Grok Dictate has Microphone access in System Settings → Privacy & Security → Microphone.',
-        ),
-      );
+      this.#onNoSpeechTimeout();
     });
 
     void this.#begin();
@@ -295,6 +361,7 @@ class SttTurnImpl implements SttTurn {
 
   sendPcm(pcm: Uint8Array): void {
     if (this.#terminal) return;
+    this.#measure(pcm);
 
     if (!this.#ready) {
       // Bounded exactly as `pipeline.rs:145` bounds it (`BACKLOG_MAX_CHUNKS`):
@@ -323,6 +390,13 @@ class SttTurnImpl implements SttTurn {
     // Guard against a server that never produces a terminal frame — which is
     // exactly what `finalize` does (spike 2).
     this.#arm('finish', this.#deps.timeouts.finishMs, () => {
+      if (!this.#ready) {
+        // Still connecting, or still retrying a network error: nothing was
+        // transcribed because nothing reached the server. Say that, rather
+        // than ending the turn as if the user had said nothing.
+        this.#failUnreachable(null);
+        return;
+      }
       this.#log.warn('no transcript.done within the finish timeout; ending the turn anyway', {
         timeoutMs: this.#deps.timeouts.finishMs,
         useFinalize: this.#options.useFinalize,
@@ -350,6 +424,54 @@ class SttTurnImpl implements SttTurn {
     this.#backlog = [];
     this.#log.debug('turn aborted', { sessionId: this.#options.sessionId });
     this.#closeSocket();
+  }
+
+  /* ---------------- no-speech watchdog ---------------- */
+
+  /** Per chunk, so the loudest chunk matches the machine's `LEVEL` peak. */
+  #measure(pcm: Uint8Array): void {
+    const { peak, rms } = pcmPeakRms(pcm);
+    const samples = Math.floor(pcm.byteLength / BYTES_PER_SAMPLE);
+    if (rms > this.#peakLevel) this.#peakLevel = rms;
+    if (peak > this.#peakSample) this.#peakSample = peak;
+    this.#sumSquares += rms * rms * samples;
+    this.#samples += samples;
+  }
+
+  /** Counts only. Rounded so a log line stays readable. */
+  #levelFields(): Record<string, number> {
+    const round = (value: number): number => Number(value.toFixed(4));
+    return {
+      peakLevel: round(this.#peakLevel),
+      peak: round(this.#peakSample),
+      rms: round(this.#samples === 0 ? 0 : Math.sqrt(this.#sumSquares / this.#samples)),
+      capturedSec: Number((this.#samples / SAMPLE_RATE_HZ).toFixed(2)),
+    };
+  }
+
+  /**
+   * No transcript yet, `noSpeechMs` into the turn. Fatal only when the
+   * microphone has delivered silence, the dead-microphone case the watchdog
+   * exists for. With sound on the line the server is still deciding, or the
+   * user has not started yet, and ending the turn there threw away real
+   * hands-free dictations (docs/analysis-2026-11-27/02, F2). A dead link is
+   * still caught by the liveness check, and an unanswered end of turn by the
+   * finish timeout.
+   */
+  #onNoSpeechTimeout(): void {
+    const fields = { sessionId: this.#options.sessionId, ...this.#levelFields() };
+    if (this.#peakLevel >= SILENT_PEAK) {
+      this.#log.info('no transcript yet, but the microphone has sound; keeping the turn', fields);
+      return;
+    }
+    this.#log.warn('no transcript and the microphone sent no sound', fields);
+    this.#fail(
+      appError(
+        'stt_no_speech',
+        `The microphone sent no sound for ${String(Math.round(this.#deps.timeouts.noSpeechMs / 1000))} seconds.`,
+        'Check that the right input device is selected and not muted, and that Grok Dictate has Microphone access in System Settings → Privacy & Security → Microphone.',
+      ),
+    );
   }
 
   /* ---------------- connect ---------------- */
@@ -384,6 +506,7 @@ class SttTurnImpl implements SttTurn {
 
   #connect(auth: SttConnectAuth): void {
     if (this.#terminal) return;
+    this.#auth = auth;
 
     const url = buildSttUrl(sttUrlOptions(this.#deps.apiBase, this.#options));
 
@@ -449,7 +572,7 @@ class SttTurnImpl implements SttTurn {
         this.#fail(
           appError(
             'stt_protocol',
-            'The xAI speech service accepted the connection but never started a transcript.',
+            `${this.#service.subject} accepted the connection but never started a transcript.`,
             'Try again. If it keeps happening, the streaming API may have changed.',
           ),
         );
@@ -519,14 +642,14 @@ class SttTurnImpl implements SttTurn {
       this.#fail(
         appError(
           'auth_expired',
-          `The xAI speech service rejected the login (HTTP ${String(status)}).`,
+          `${this.#service.subject} rejected the login (HTTP ${String(status)}).`,
           'Open the Sign in window and paste a fresh xAI API key, or run `grok` in a terminal.',
         ),
       );
       return;
     }
 
-    void this.#failUnknownHandshake(request, response, status, headers);
+    void this.#failUnknownHandshake(auth, request, response, status, headers);
   }
 
   /**
@@ -534,6 +657,7 @@ class SttTurnImpl implements SttTurn {
    * can say the model is missing instead of a generic refused-connection.
    */
   async #failUnknownHandshake(
+    auth: SttConnectAuth,
     request: ClientRequest,
     response: IncomingMessage,
     status: number,
@@ -549,7 +673,7 @@ class SttTurnImpl implements SttTurn {
       headers: { ...headers },
       body,
     });
-    this.#fail(errorFromSttHandshake(status, body));
+    this.#fail(errorFromSttHandshake(status, body, auth.kind));
   }
 
   #retryAfterRateLimit(auth: SttConnectAuth, headers: IncomingHttpHeaders): void {
@@ -559,7 +683,7 @@ class SttTurnImpl implements SttTurn {
       this.#fail(
         appError(
           'stt_rate_limited',
-          'The xAI speech service is rate limiting this account.',
+          `${this.#service.subject} is rate limiting this account.`,
           retryAfter === null
             ? 'Wait a few seconds and try again.'
             : `Wait about ${String(Math.ceil(retryAfter / 1000))} seconds and try again.`,
@@ -583,7 +707,7 @@ class SttTurnImpl implements SttTurn {
       this.#fail(
         appError(
           'stt_rate_limited',
-          'The xAI speech service is rate limiting this account.',
+          `${this.#service.subject} is rate limiting this account.`,
           `It asked us to wait ${String(Math.ceil(delay / 1000))} seconds. Try again after that.`,
         ),
       );
@@ -626,10 +750,12 @@ class SttTurnImpl implements SttTurn {
         // (docs/spike-results.md) and deliberately do not count.
         this.#clear('noSpeech');
         if (update.kind === 'interim') {
+          this.#interimWords = countWords(update.text);
           this.#handlers.onInterim(update.text);
           return;
         }
         this.#finalCount++;
+        this.#onFinalDiagnostics(update.text, frame.startSec, frame.durationSec);
         this.#handlers.onFinal(update.text);
         return;
       }
@@ -642,7 +768,7 @@ class SttTurnImpl implements SttTurn {
         this.#fail(
           appError(
             'stt_protocol',
-            `The xAI speech service reported an error: ${frame.message}`,
+            `${this.#service.subject} reported an error: ${frame.message}`,
             'Try again. The audio just recorded is still in memory.',
           ),
         );
@@ -660,6 +786,27 @@ class SttTurnImpl implements SttTurn {
         this.#log.warn('unparseable server frame', { reason: frame.reason });
         return;
     }
+  }
+
+  /**
+   * Counts and timings only, never text (docs/analysis-2026-11-27/02, plan
+   * step 1). Words per final against the server's segment timing is how a
+   * dropped stretch of speech shows up in a log, and the preview's word count
+   * just before the final shows whether the re-transcription came back
+   * shorter than what the user saw.
+   */
+  #onFinalDiagnostics(text: string, startSec: number | null, durationSec: number | null): void {
+    const words = countWords(text);
+    this.#wordCount += words;
+    this.#log.info('final', {
+      sessionId: this.#options.sessionId,
+      index: this.#finalCount,
+      words,
+      interimWords: this.#interimWords,
+      startSec,
+      durationSec,
+    });
+    this.#interimWords = 0;
   }
 
   #onCreated(): void {
@@ -751,7 +898,7 @@ class SttTurnImpl implements SttTurn {
         this.#fail(
           appError(
             'stt_connect',
-            'The connection to the xAI speech service stopped responding.',
+            `The connection to ${this.#service.object} stopped responding.`,
             'Check your network connection and try again — nothing was typed.',
           ),
         );
@@ -782,6 +929,13 @@ class SttTurnImpl implements SttTurn {
   #sendEndOfTurn(): void {
     const socket = this.#socket;
     if (socket === null || socket.readyState !== WebSocket.OPEN) return;
+    // F7: give the server's VAD and decoder silence to settle the last word
+    // on. Whole zero chunks, sent here and nowhere else, so the captured audio
+    // and `#bytesSent` stay exactly what the microphone delivered.
+    for (let i = 0; i < END_OF_TURN_PADDING_MS / CHUNK_DURATION_MS; i++) {
+      socket.send(new Uint8Array(CHUNK_BYTES));
+      this.#paddingBytesSent += CHUNK_BYTES;
+    }
     // Spike 2 chose `audio.done`: same latency, and it is the only one that
     // yields `transcript.done` and lets the server close.
     const message = this.#options.useFinalize ? '{"type":"finalize"}' : '{"type":"audio.done"}';
@@ -789,7 +943,12 @@ class SttTurnImpl implements SttTurn {
     this.#log.debug('end of turn sent', {
       message,
       audioSec: Number((this.#bytesSent / BYTES_PER_SECOND).toFixed(2)),
+      paddingSec: this.#paddingSec(),
     });
+  }
+
+  #paddingSec(): number {
+    return Number((this.#paddingBytesSent / BYTES_PER_SECOND).toFixed(2));
   }
 
   /* ---------------- termination ---------------- */
@@ -804,16 +963,28 @@ class SttTurnImpl implements SttTurn {
     // Grok CLI parses and discards. It is audio-seconds for the whole session
     // (spike 4), which is the honest number to compare against billing, and the
     // only instrumentation that can answer §9.1's cost question.
+    //
+    // It counts our end-of-turn padding too. The log keeps the server's figure
+    // with `paddingSec` beside it (so `durationSec = sentSec + paddingSec` on a
+    // lossless stream); history and stats get the user's audio only.
+    const paddingSec = this.#paddingSec();
     this.#log.info('turn complete', {
       sessionId: this.#options.sessionId,
       durationSec,
+      paddingSec,
       finals: this.#finalCount,
+      words: this.#wordCount,
+      // Preview words after the last final: text the user saw that no final
+      // covers, which the state machine drops on a successful turn (F5).
+      uncoveredInterimWords: this.#interimWords,
       sentSec: Number((this.#bytesSent / BYTES_PER_SECOND).toFixed(2)),
       language: this.#detectedLanguage,
       wallMs: this.#deps.now() - this.#startedAt,
     });
 
-    this.#handlers.onDone(durationSec);
+    this.#handlers.onDone(
+      durationSec === null ? null : Math.max(0, Number((durationSec - paddingSec).toFixed(3))),
+    );
     this.#closeSocket();
   }
 
@@ -838,7 +1009,7 @@ class SttTurnImpl implements SttTurn {
     this.#fail(
       appError(
         'stt_connect',
-        'The connection to the xAI speech service dropped mid-sentence.',
+        `The connection to ${this.#service.object} dropped mid-sentence.`,
         'Check your network connection and try again — nothing was typed.',
         { code, reason },
       ),
@@ -851,30 +1022,73 @@ class SttTurnImpl implements SttTurn {
       this.#fail(
         appError(
           'stt_connect',
-          `Connecting to the xAI speech service timed out after ${String(Math.round(this.#deps.timeouts.connectMs / 1000))} seconds.`,
+          `Connecting to ${this.#service.object} timed out after ${String(Math.round(this.#deps.timeouts.connectMs / 1000))} seconds.`,
           'Check your network connection and try again.',
           error,
         ),
       );
       return;
     }
-    if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|ECONNRESET|EHOSTUNREACH/i.test(message)) {
-      this.#fail(
-        appError(
-          'stt_connect',
-          'Grok Dictate could not reach the xAI speech service.',
-          'Check your network connection and try again — nothing was typed.',
-          error,
-        ),
-      );
+    const code = networkErrorCode(error);
+    if (code !== null) {
+      if (!this.#ready && this.#retryAfterNetworkError(code)) return;
+      this.#failUnreachable(error);
       return;
     }
     this.#fail(
       appError(
         'stt_connect',
-        'The connection to the xAI speech service failed.',
+        `The connection to ${this.#service.object} failed.`,
         'Try again. If it keeps happening, check your network connection.',
         error,
+      ),
+    );
+  }
+
+  /**
+   * A connect-phase network error, before the session exists: retry it while
+   * the budget lasts (see `CONNECT_RETRY_BUDGET_MS`). Returns false once the
+   * budget is spent, and the caller reports the error.
+   */
+  #retryAfterNetworkError(code: string): boolean {
+    const auth = this.#auth;
+    if (auth === null) return false;
+    const now = this.#deps.now();
+    this.#networkFailedAt ??= now;
+    const delay = Math.max(
+      NETWORK_RETRY_MIN_MS,
+      backoffDelayMs(this.#networkRetries, {
+        baseMs: NETWORK_RETRY_BASE_MS,
+        maxMs: NETWORK_RETRY_MAX_MS,
+        random: this.#deps.random,
+      }),
+    );
+    if (now - this.#networkFailedAt + delay > this.#deps.timeouts.connectRetryMs) return false;
+
+    this.#networkRetries++;
+    this.#clear('ready');
+    // Detach first, so the close that follows the error is not read as a drop.
+    this.#closeSocket();
+    this.#log.info('network error while connecting; retrying', {
+      sessionId: this.#options.sessionId,
+      code,
+      retry: this.#networkRetries,
+      delayMs: delay,
+      bufferedChunks: this.#backlog.length,
+    });
+    this.#arm('retry', delay, () => {
+      this.#connect(auth);
+    });
+    return true;
+  }
+
+  #failUnreachable(cause: Error | null): void {
+    this.#fail(
+      appError(
+        'stt_connect',
+        `Grok Dictate could not reach ${this.#service.object}.`,
+        'Check your network connection and try again — nothing was typed.',
+        cause ?? undefined,
       ),
     );
   }
@@ -888,6 +1102,7 @@ class SttTurnImpl implements SttTurn {
       sessionId: this.#options.sessionId,
       code: error.code,
       sentSec: Number((this.#bytesSent / BYTES_PER_SECOND).toFixed(2)),
+      ...(this.#networkRetries > 0 ? { networkRetries: this.#networkRetries } : {}),
     });
     this.#closeSocket();
     this.#handlers.onError(error);
@@ -962,6 +1177,23 @@ function grokComConnectHeaders(cookieHeader: string): Record<string, string> {
     Referer: `${GROK_COM_ORIGIN}/`,
     'User-Agent': GROK_COM_USER_AGENT,
   };
+}
+
+/**
+ * The retryable network code behind a socket error, or null. `ws` re-emits the
+ * request's own error, so `code` is usually set; a reset mid-handshake reads
+ * "socket hang up" and carries `ECONNRESET` only there.
+ */
+function networkErrorCode(error: Error): string | null {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code !== undefined && RETRYABLE_NETWORK_CODES.includes(code)) return code;
+  return RETRYABLE_NETWORK_CODES.find((known) => error.message.includes(known)) ?? null;
+}
+
+/** Whitespace-separated words. A count for the log; the text itself never is. */
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed.length === 0 ? 0 : trimmed.split(/\s+/).length;
 }
 
 function rawToString(data: RawData): string {

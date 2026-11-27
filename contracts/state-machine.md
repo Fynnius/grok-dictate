@@ -261,6 +261,8 @@ Phase 5 (§5b) checks these. Each is covered by a unit test in `src/main/state/m
 | non-empty   | empty     | `not_inserted(reason='session_error')`             | one row, `inserted: false`                          | set              |
 | any         | non-empty | `not_inserted(reason='session_error_unconfirmed')` | one row, `inserted: false`, `unconfirmedTail: true` | set              |
 
+**A network error while connecting arrives late, not early.** A DNS or unreachable error before `transcript.created` (typical for the first press after wake) is retried inside the STT client for up to 5 s while the audio keeps buffering. The turn stays in `recording` meanwhile. Only if the client gives up does `SESSION_ERROR` arrive, and the rows above apply unchanged.
+
 **Insertion is never attempted in any of them.** The turn is incomplete, and half a sentence appearing in the user's editor is worse than none — the recovery is ⌃⌘V once they have decided they want it. Salvaged interim text is emphatically not an exception: §9.1 still holds, and `beginInsert` still reads `committed` alone.
 
 Phase 1 wrote only the first row, so the second case lost everything: a network drop after a minute of good dictation cleared `committed`, left `lastTranscript` alone, and gave ⌃⌘V nothing to re-insert. docs/phase-3-report.md §5.2 recorded that as "a product judgement, not a defect, but it should be a conscious one". This is the conscious one.

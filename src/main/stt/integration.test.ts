@@ -270,7 +270,9 @@ describe('press → capture → real socket → insert', () => {
     server.done(12.865);
     await waitFor(() => orchestrator.snapshot.state === 'idle');
 
-    expect(history.entries[0]?.durationSec).toBe(12.865);
+    // The server counts the client's 300 ms of end-of-turn padding; the row
+    // records the user's audio (F7).
+    expect(history.entries[0]?.durationSec).toBe(12.565);
   });
 
   it('does not lose the audio captured during the handshake', async () => {
