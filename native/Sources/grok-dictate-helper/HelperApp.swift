@@ -8,8 +8,9 @@
 /// by `BackgroundInsertion`, because a tier that waits (the paste tier waits for
 /// a read receipt; injection used to pace itself between chunks) would stall the
 /// tap callback on the main thread long enough for macOS to disable the tap.
-/// Results hop back to main before being emitted, so stdout has exactly one
-/// writer and frame order is preserved (contract §1).
+/// Results hop back to main before being emitted, so frame order is preserved
+/// (contract §1). The tiers' own `log` lines are emitted from the insertion
+/// queue, so `emit` serialises every stdout write on one queue of its own.
 ///
 /// The paste tier hops back the *other* way for two short moments — promised
 /// pasteboard data is serviced by AppKit on the main run loop, so publishing and
@@ -37,6 +38,8 @@ final class HelperApp {
     private var insertion: BackgroundInsertion?
     private var outputMute: OutputMuting?
     private var pasteInserter: PasteInserter?
+    /// Every stdout write, and `stdoutIsBroken`, belong to this queue. See `emit`.
+    private let stdoutQueue = DispatchQueue(label: "com.grokdictate.helper.stdout")
     private var stdoutIsBroken = false
     private var isShuttingDown = false
 
@@ -362,21 +365,31 @@ final class HelperApp {
 
     /// The single writer. Contract §1: "The helper must not write anything to
     /// stdout that is not a frame."
+    ///
+    /// Called from main *and* from the insertion queue — the tiers log while
+    /// they work — so every write goes through `stdoutQueue`. Without it two
+    /// frames could interleave once the pipe is full and a write is split, and
+    /// `stdoutIsBroken` was a flag two threads read and wrote. `sync`, so a
+    /// frame is on the wire when `emit` returns, as before.
     func emit(_ frame: HelperFrame) {
-        guard !stdoutIsBroken else { return }
         guard let data = frame.encoded().data(using: .utf8) else { return }
-        do {
-            try FileHandle.standardOutput.write(contentsOf: data)
-        } catch {
-            // The app is gone or its pipe is closed. Stop writing — with
-            // SIGPIPE ignored this would otherwise repeat on every frame — and
-            // leave through the same door as an EOF on stdin.
-            stdoutIsBroken = true
-            FileHandle.standardError.write(
-                Data("grok-dictate-helper: stdout closed, exiting\n".utf8)
-            )
-            exitCleanly(code: 0)
+        let brokeNow: Bool = stdoutQueue.sync {
+            guard !stdoutIsBroken else { return false }
+            do {
+                try FileHandle.standardOutput.write(contentsOf: data)
+                return false
+            } catch {
+                // The app is gone or its pipe is closed. Stop writing — with
+                // SIGPIPE ignored this would otherwise repeat on every frame.
+                stdoutIsBroken = true
+                return true
+            }
         }
+        guard brokeNow else { return }
+        // Leave through the same door as an EOF on stdin, on main, where
+        // everything `shutdown` touches lives.
+        FileHandle.standardError.write(Data("grok-dictate-helper: stdout closed, exiting\n".utf8))
+        DispatchQueue.main.async { [weak self] in self?.exitCleanly(code: 0) }
     }
 
     private func exitCleanly(code: Int32) -> Never {
