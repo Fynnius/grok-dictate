@@ -37,8 +37,26 @@ export interface HelperSupervisorOptions {
   readonly restartMaxMs?: number;
   /** Give up after this many consecutive failed starts. */
   readonly maxConsecutiveRestarts?: number;
+  /**
+   * How long a child must stay up before its death no longer counts towards
+   * `maxConsecutiveRestarts`. Defaults to `STABLE_UPTIME_MS`.
+   */
+  readonly stableUptimeMs?: number;
   readonly random?: () => number;
+  /** Injectable clock for the uptime check. */
+  readonly now?: () => number;
 }
+
+/**
+ * A helper that ran this long was working, so its death starts a fresh restart
+ * curve.
+ *
+ * This used to be "any parsed frame", which a helper that crashes just after
+ * `ready` — in tap install, say, which runs after it — sends every time. Such a
+ * helper restarted at the base backoff for ever, never reached the give-up, and
+ * the "could not be restarted" pill never appeared (04-bugs B8).
+ */
+const STABLE_UPTIME_MS = 30_000;
 
 export type HelperExitInfo = {
   readonly code: number | null;
@@ -61,10 +79,12 @@ export class HelperSupervisor {
   #restartTimer: NodeJS.Timeout | null = null;
   #stopping = false;
   #consecutiveFailures = 0;
+  readonly #now: () => number;
 
   constructor(options: HelperSupervisorOptions) {
     this.#options = options;
     this.#log = options.logger.child('helper');
+    this.#now = options.now ?? Date.now;
     this.#backoff = new Backoff({
       baseMs: options.restartBaseMs ?? 250,
       maxMs: options.restartMaxMs ?? 10_000,
@@ -105,6 +125,17 @@ export class HelperSupervisor {
       return;
     }
     this.#child = child;
+    const startedAt = this.#now();
+
+    /**
+     * A write to a child that has died but whose `exit` is not processed yet
+     * fails asynchronously with `EPIPE`. Unhandled, that `error` event is an
+     * uncaught exception in Electron main — a crash dialog on top of a dead
+     * helper (04-bugs B7). The `exit` handler below owns the restart.
+     */
+    child.stdin.on('error', (error) => {
+      this.#log.warn('could not write to the helper; it is exiting', { err: error });
+    });
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
@@ -162,7 +193,7 @@ export class HelperSupervisor {
           code,
           signal,
         });
-        this.#scheduleRestart({ code, signal });
+        this.#scheduleRestart({ code, signal }, this.#now() - startedAt);
       });
     });
   }
@@ -221,10 +252,6 @@ export class HelperSupervisor {
       });
       return;
     }
-    // A frame proves the helper is alive and talking; reset the restart curve.
-    this.#consecutiveFailures = 0;
-    this.#backoff.reset();
-
     if (parsed.frame.type === 'log') {
       const { level, msg } = parsed.frame;
       this.#log[level](msg);
@@ -233,7 +260,14 @@ export class HelperSupervisor {
     for (const listener of this.#frameListeners) listener(parsed.frame);
   }
 
-  #scheduleRestart(exit: { code: number | null; signal: NodeJS.Signals | null }): void {
+  #scheduleRestart(
+    exit: { code: number | null; signal: NodeJS.Signals | null },
+    uptimeMs = 0,
+  ): void {
+    if (uptimeMs >= (this.#options.stableUptimeMs ?? STABLE_UPTIME_MS)) {
+      this.#consecutiveFailures = 0;
+      this.#backoff.reset();
+    }
     this.#consecutiveFailures += 1;
     const max = this.#options.maxConsecutiveRestarts ?? 10;
     if (this.#consecutiveFailures > max) {
