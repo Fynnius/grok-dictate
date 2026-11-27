@@ -155,7 +155,13 @@ export interface SessionContext {
    */
   readonly peakLevel: number;
   readonly lastTranscript: string | null;
-  readonly pendingStart: boolean;
+  /**
+   * A press that arrived while busy (§5), and the mode it asks for. `'hold'`
+   * from a `ptt_down`; a `toggle` while it is queued upgrades it to `'toggle'`,
+   * so Fn+Space pressed during processing or inserting still starts hands-free
+   * (docs/analysis-2026-11-27/04-bugs.md B5). `null` when nothing is queued.
+   */
+  readonly pendingStart: SessionMode | null;
   readonly secureInput: boolean;
   /**
    * Who macOS reports is holding Secure Input, while `secureInput` is true.
@@ -235,7 +241,7 @@ export const INITIAL_CONTEXT: SessionContext = {
   level: 0,
   peakLevel: 0,
   lastTranscript: null,
-  pendingStart: false,
+  pendingStart: null,
   secureInput: false,
   secureInputHolder: null,
   startedAt: null,
@@ -324,7 +330,7 @@ function cancelToIdle(ctx: SessionContext): Step {
       sessionId: null,
       committed: [],
       interim: '',
-      pendingStart: false,
+      pendingStart: null,
       level: 0,
       lastTranscript: text.length > 0 ? text : ctx.lastTranscript,
     },
@@ -467,7 +473,7 @@ function startSession(ctx: SessionContext, mode: SessionMode, env: MachineEnv): 
     // Per turn, not per app: last turn's loud microphone says nothing about
     // whether this one's is muted.
     peakLevel: 0,
-    pendingStart: false,
+    pendingStart: null,
     startedAt,
     elapsedMs: 0,
     durationSec: null,
@@ -541,7 +547,7 @@ function enterBlocked(snapshot: Snapshot, holder: SecureInputHolder | null): Ste
     {
       ...ctx,
       secureInput: true,
-      pendingStart: false,
+      pendingStart: null,
       secureInputHolder: holder,
     },
     effects,
@@ -697,13 +703,13 @@ function finishInsert(
   if (ctx.secureInput) {
     effects.push({ type: 'hud', view: insertView(outcome, text, reasonWhenFailed) });
     effects.push(trayBlockedEffect('blocked', ctx.secureInputHolder));
-    return step('blocked', { ...cleared, pendingStart: false }, effects);
+    return step('blocked', { ...cleared, pendingStart: null }, effects);
   }
 
-  if (cleared.pendingStart) {
+  if (cleared.pendingStart !== null) {
     // Draining straight into a new recording: the transient "inserted" HUD
     // would be replaced within a frame, so it is skipped deliberately.
-    const started = startSession({ ...cleared, pendingStart: false }, 'hold', env);
+    const started = startSession({ ...cleared, pendingStart: null }, cleared.pendingStart, env);
     return { snapshot: started.snapshot, effects: [...effects, ...started.effects] };
   }
 
@@ -870,7 +876,7 @@ function toIdleWithError(ctx: SessionContext, error: AppError): Step {
       committed: [],
       interim: '',
       inserting: null,
-      pendingStart: false,
+      pendingStart: null,
       lastTranscript: salvaged.length > 0 ? salvaged : ctx.lastTranscript,
     },
     effects,
@@ -919,13 +925,50 @@ function endTurn(ctx: SessionContext, durationSec: number | null, env: MachineEn
   const withDuration: SessionContext = { ...ctx, durationSec };
   if (committedText(withDuration).length === 0) {
     const { message, hint } = noSpeechCopy(withDuration.peakLevel);
-    return step('idle', { ...withDuration, sessionId: null, interim: '', pendingStart: false }, [
+    return step('idle', { ...withDuration, sessionId: null, interim: '', pendingStart: null }, [
       { type: 'hud', view: { kind: 'error', message, hint } },
       { type: 'tray', state: 'idle', secureInput: withDuration.secureInput },
       { type: 'cue', cue: 'error' },
     ]);
   }
   return beginInsert(withDuration, null, env);
+}
+
+/**
+ * A key event while `processing` or `inserting` — the queue of §5.
+ *
+ * Fn+Space is three frames (§4). Its `ptt_down` queues a hold, its `toggle`
+ * upgrades that queued hold to hands-free, and its `ptt_up` clears only a
+ * hold: a hands-free start does not need the key held. The queue used to be a
+ * boolean, the `toggle` was ignored and the `ptt_up` cleared it, so Fn+Space
+ * pressed in the second after a dictation stopped recorded nothing at all
+ * (docs/analysis-2026-11-27/04-bugs.md B5).
+ *
+ * A `toggle` with no hold queued is still ignored: it is the Space of the
+ * Fn+Space that just *stopped* hands-free (§4), or the pill's ✓. A bare
+ * `ptt_down` over a queued hands-free start turns it back into a hold that its
+ * release then clears — Fn ends hands-free (§4), even one that has not begun.
+ */
+function queuePress(
+  snapshot: Snapshot,
+  event: Extract<PostSecureEvent, { type: 'PTT_DOWN' | 'PTT_UP' | 'TOGGLE' }>,
+): Step {
+  const { state, ctx } = snapshot;
+  switch (event.type) {
+    case 'PTT_DOWN':
+      return step(state, { ...ctx, pendingStart: 'hold' }, [
+        { type: 'log', level: 'debug', message: `ptt_down queued while ${state}` },
+      ]);
+    case 'PTT_UP':
+      return step(state, ctx.pendingStart === 'hold' ? { ...ctx, pendingStart: null } : ctx, []);
+    case 'TOGGLE':
+      if (ctx.pendingStart !== 'hold') {
+        return ignored(snapshot, `not meaningful while ${state}`, event);
+      }
+      return step(state, { ...ctx, pendingStart: 'toggle' }, [
+        { type: 'log', level: 'debug', message: `queued press converted to hands-free (${state})` },
+      ]);
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -964,7 +1007,7 @@ export function reduce(snapshot: Snapshot, event: SessionEvent, env: MachineEnv)
         {
           ...ctx,
           secureInput: false,
-          pendingStart: false,
+          pendingStart: null,
           sessionId: null,
           secureInputHolder: null,
         },
@@ -1066,7 +1109,7 @@ function reduceRecording(snapshot: Snapshot, event: PostSecureEvent, env: Machin
       if (minHoldMs > 0 && ctx.startedAt !== null && env.now() - ctx.startedAt < minHoldMs) {
         return step(
           'idle',
-          { ...ctx, sessionId: null, committed: [], interim: '', pendingStart: false, level: 0 },
+          { ...ctx, sessionId: null, committed: [], interim: '', pendingStart: null, level: 0 },
           [
             { type: 'cancel_capture', sessionId },
             { type: 'abort_stt', sessionId },
@@ -1241,7 +1284,7 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
       // through the reducer directly.
       return step(
         'idle',
-        { ...ctx, sessionId: null, committed: [], interim: '', pendingStart: false, level: 0 },
+        { ...ctx, sessionId: null, committed: [], interim: '', pendingStart: null, level: 0 },
         [
           { type: 'abort_stt', sessionId },
           ...unmuteEffect(ctx),
@@ -1261,11 +1304,9 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
 
     // §5: queue the press rather than dropping it.
     case 'PTT_DOWN':
-      return step('processing', { ...ctx, pendingStart: true }, [
-        { type: 'log', level: 'debug', message: 'ptt_down queued while processing' },
-      ]);
     case 'PTT_UP':
-      return step('processing', { ...ctx, pendingStart: false }, []);
+    case 'TOGGLE':
+      return queuePress(snapshot, event);
 
     case 'SESSION_ERROR':
       return toIdleWithError(ctx, event.error);
@@ -1277,7 +1318,6 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
         [],
       );
 
-    case 'TOGGLE':
     case 'RETRY_INSERT':
     case 'INSERT_TEXT':
     case 'INSERT_RESULT':
@@ -1305,11 +1345,9 @@ function reduceInserting(snapshot: Snapshot, event: PostSecureEvent, env: Machin
 
     // §5 — the  resolution.
     case 'PTT_DOWN':
-      return step('inserting', { ...ctx, pendingStart: true }, [
-        { type: 'log', level: 'debug', message: 'ptt_down queued while inserting' },
-      ]);
     case 'PTT_UP':
-      return step('inserting', { ...ctx, pendingStart: false }, []);
+    case 'TOGGLE':
+      return queuePress(snapshot, event);
 
     case 'SESSION_ERROR':
       return finishInsert(
@@ -1373,7 +1411,6 @@ function reduceInserting(snapshot: Snapshot, event: PostSecureEvent, env: Machin
         },
       ]);
 
-    case 'TOGGLE':
     case 'RETRY_INSERT':
     case 'INSERT_TEXT':
     case 'FRONTMOST':

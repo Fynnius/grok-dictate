@@ -451,12 +451,66 @@ describe('ptt_down while busy —  (contract §5)', () => {
       { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
     ]);
     expect(snapshot.state).toBe('idle');
-    expect(snapshot.ctx.pendingStart).toBe(false);
+    expect(snapshot.ctx.pendingStart).toBeNull();
   });
 
   it('never silently drops a press: it is either queued or explicitly cleared', () => {
     const { snapshot } = run([...TO_INSERTING, { type: 'PTT_DOWN', ts: 10 }]);
-    expect(snapshot.ctx.pendingStart).toBe(true);
+    expect(snapshot.ctx.pendingStart).toBe('hold');
+  });
+
+  describe('Fn+Space while busy starts hands-free (B5)', () => {
+    // Fn+Space is three frames: ptt_down, toggle, ptt_up (§4).
+    const FN_SPACE: readonly SessionEvent[] = [
+      { type: 'PTT_DOWN', ts: 10 },
+      { type: 'TOGGLE', ts: 11 },
+      { type: 'PTT_UP', ts: 12 },
+    ];
+
+    it('while inserting: the drain starts a hands-free session', () => {
+      const { snapshot } = run([
+        ...TO_INSERTING,
+        ...FN_SPACE,
+        { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+      ]);
+      expect(snapshot.state).toBe('recording');
+      expect(snapshot.ctx.sessionId).toBe('s2');
+      expect(snapshot.ctx.mode).toBe('toggle');
+    });
+
+    it('while processing: survives the release and starts hands-free after the insert', () => {
+      const { snapshot } = run([
+        { type: 'PTT_DOWN', ts: 1 },
+        { type: 'PTT_UP', ts: 2 },
+        ...FN_SPACE,
+        { type: 'TRANSCRIPT_FINAL', sessionId: 's1', text: 'erste Aufnahme' },
+        { type: 'TURN_ENDED', sessionId: 's1', durationSec: 2 },
+        { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+      ]);
+      expect(snapshot.state).toBe('recording');
+      expect(snapshot.ctx.mode).toBe('toggle');
+      // Hands-free: the Fn release that follows the start does not end it.
+      const released = reduce(snapshot, { type: 'PTT_UP', ts: 20 }, testEnv());
+      expect(released.snapshot.state).toBe('recording');
+    });
+
+    it('a toggle with nothing queued is still ignored', () => {
+      // The Space of the Fn+Space that just stopped hands-free, or the ✓.
+      const { snapshot } = run([...TO_INSERTING, { type: 'TOGGLE', ts: 10 }]);
+      expect(snapshot.ctx.pendingStart).toBeNull();
+    });
+
+    it('a bare Fn over a queued hands-free start cancels it on release', () => {
+      const { snapshot } = run([
+        ...TO_INSERTING,
+        ...FN_SPACE,
+        { type: 'PTT_DOWN', ts: 13 },
+        { type: 'PTT_UP', ts: 14 },
+        { type: 'INSERT_RESULT', sessionId: 's1', outcome: CONFIRMED },
+      ]);
+      expect(snapshot.state).toBe('idle');
+      expect(snapshot.ctx.pendingStart).toBeNull();
+    });
   });
 });
 
@@ -602,7 +656,7 @@ describe('Secure Input (contract §8, )', () => {
       { type: 'SECURE_INPUT', enabled: false },
     ]);
     expect(snapshot.state).toBe('idle');
-    expect(snapshot.ctx.pendingStart).toBe(false);
+    expect(snapshot.ctx.pendingStart).toBeNull();
   });
 
   it('lets an insert already in flight complete, then lands in blocked', () => {
@@ -948,7 +1002,7 @@ describe('contract §9 invariants', () => {
         event.type === 'PTT_DOWN' &&
         (before.state === 'inserting' || before.state === 'processing')
       ) {
-        expect(stepped.snapshot.ctx.pendingStart).toBe(true);
+        expect(stepped.snapshot.ctx.pendingStart).toBe('hold');
       }
       snapshot = stepped.snapshot;
     }
@@ -1602,7 +1656,7 @@ describe('hands-free ends on a bare Fn as well as on Fn+Space', () => {
       { type: 'PTT_UP', ts: 5 },
     ]);
     expect(snapshot.state).toBe('processing');
-    expect(snapshot.ctx.pendingStart).toBe(false);
+    expect(snapshot.ctx.pendingStart).toBeNull();
   });
 
   it('still stops on Fn+Space', () => {

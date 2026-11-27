@@ -63,7 +63,7 @@ Carried alongside the state; not part of it.
 | `committed`      | `speech_final` segments accumulated this turn. **The only text ever inserted.**                                                                                                                                                                                                       |
 | `interim`        | Live preview text. Never inserted.                                                                                                                                                                                                                                                    |
 | `lastTranscript` | Survives the session; what `Ctrl+Cmd+V` re-inserts.                                                                                                                                                                                                                                   |
-| `pendingStart`   | A `ptt_down` that arrived while busy. See §5.                                                                                                                                                                                                                                         |
+| `pendingStart`   | A press that arrived while busy, and its mode: `hold`, `toggle` or none. See §5.                                                                                                                                                                                                      |
 | `secureInput`    | Latest value from the helper.                                                                                                                                                                                                                                                         |
 | `startedAt`      | For the HUD's elapsed timer and the recording cap.                                                                                                                                                                                                                                    |
 
@@ -116,8 +116,10 @@ Carried alongside the state; not part of it.
 | `TURN_ENDED` with `committed` empty     | `idle`       | `hud(error "no speech detected")`                                          |
 | `CANCEL`                                | `idle`       | `abort_stt`, `unmute_output`, `hud(hidden)`                                |
 | `SILENCE_GATED`                         | `idle`       | `abort_stt`, `hud(hidden)` — a short silent tap; not an error              |
-| `PTT_DOWN`                              | `processing` | `pendingStart = true` — see §5                                             |
-| `PTT_UP`                                | `processing` | `pendingStart = false`                                                     |
+| `PTT_DOWN`                              | `processing` | `pendingStart = hold` — see §5                                             |
+| `PTT_UP`                                | `processing` | clears a `pendingStart` of `hold`; a queued `toggle` stays                 |
+| `TOGGLE` with `pendingStart = hold`     | `processing` | `pendingStart = toggle` — Fn+Space while busy, §5                          |
+| `TOGGLE` otherwise                      | —            | the Space after an Fn that stopped hands-free (§4), or the pill's ✓        |
 | `SECURE_INPUT(true)`                    | `blocked`    | the in-flight turn still lands in `blocked` and in history, never inserted |
 | `SESSION_ERROR`                         | `idle`       | see §10                                                                    |
 
@@ -130,8 +132,9 @@ Carried alongside the state; not part of it.
 | `INSERT_TIMEOUT`     | `idle`                                   | treated exactly as `INSERT_RESULT(tier:'none', ok:false)`                |
 | `TURN_ENDED`         | `inserting`                              | absorbs `durationSec`; reachable only for an ad-hoc insert since §12     |
 | `TRANSCRIPT_FINAL`   | `inserting`                              | appended to `committed` and logged at `warn`; **not typed** — see §7     |
-| **`PTT_DOWN`**       | `inserting`                              | **`pendingStart = true`** — the §11.3 resolution, see §5                 |
-| `PTT_UP`             | `inserting`                              | `pendingStart = false`                                                   |
+| **`PTT_DOWN`**       | `inserting`                              | **`pendingStart = hold`** — the §11.3 resolution, see §5                 |
+| `PTT_UP`             | `inserting`                              | clears a `pendingStart` of `hold`; a queued `toggle` stays               |
+| `TOGGLE`             | `inserting`                              | `pendingStart = toggle` if it was `hold`; otherwise ignored, §5          |
 | `CANCEL`             | —                                        | an insert in flight cannot be recalled; the events may already be posted |
 | `SECURE_INPUT(true)` | `inserting`                              | flagged; the state becomes `blocked` when the result arrives             |
 | `SESSION_ERROR`      | `idle`                                   | `hud(not_inserted)` — the transcript is preserved, so nothing is lost    |
@@ -160,7 +163,7 @@ Pressing `Fn+Space` produces **three** frames: `ptt_down` (Fn), `toggle` (Space 
 - `idle` + `ptt_down` starts recording in `hold` mode **immediately** — no delay. and §11.2.6: a ~180 ms disambiguation window would clip the first word. The WebSocket handshake window is the disambiguation window instead, and the PCM captured during it is buffered (§4.3), so nothing is lost either way.
 - A `toggle` arriving while `mode=hold` converts the session to hands-free, so the following `ptt_up` does not stop it.
 - **In hands-free, a bare `ptt_down` also stops.** Added in Phase 5 at the user's direction — _"i want to toggle not by pressing fn + space AGAIN, but only pressing fn should be possible aswell"_. It is the obvious gesture, and Phase 5's HT-9 log caught the old behaviour turning it down (`ignored PTT_DOWN: already recording`) immediately before the user reached for Fn+Space instead.
-- Fn+Space still stops hands-free — on its `ptt_down`, now. The `toggle` and `ptt_up` that follow both arrive in `processing`, where `toggle` is ignored and `ptt_up` clears `pendingStart`, so nothing restarts and no stray space is typed.
+- Fn+Space still stops hands-free — on its `ptt_down`, now. The `toggle` and `ptt_up` that follow both arrive in `processing` with nothing queued, where `toggle` is ignored and `ptt_up` has nothing to clear, so nothing restarts and no stray space is typed.
 - In `hold` mode a second `ptt_down` is still ignored: it is the key that is already down.
 
 **Known consequence:** pressing Space mid-hold converts an intended push-to-talk into hands-free. That is inherent to the gesture, not a bug in the machine.
@@ -173,10 +176,13 @@ lists this under "Not thought through": _"what happens if the user holds Fn whil
 
 **Resolution: the press is queued, not dropped, and not honoured immediately.**
 
-- `PTT_DOWN` in `inserting` or `processing` sets `pendingStart`.
-- On reaching `idle`, if `pendingStart` is set, the machine transitions straight to `recording` with a **new** `sessionId` and re-runs the start effects.
-- A `PTT_UP` arriving before the drain **clears** `pendingStart`. The key was released before we could start, so there is nothing to record — starting then would open a hot mic the user is no longer holding.
+- `PTT_DOWN` in `inserting` or `processing` sets `pendingStart = hold`.
+- A `TOGGLE` while `pendingStart = hold` upgrades it to `toggle`: that is Fn+Space pressed while busy, and it asks for hands-free. A `TOGGLE` with nothing queued is still ignored (§4).
+- On reaching `idle`, if `pendingStart` is set, the machine transitions straight to `recording` in **that mode**, with a **new** `sessionId`, and re-runs the start effects.
+- A `PTT_UP` arriving before the drain **clears** a `pendingStart` of `hold`. The key was released before we could start, so there is nothing to record — starting then would open a hot mic the user is no longer holding. A queued `toggle` survives the release, because hands-free does not need the key held. A further `PTT_DOWN` turns it back into `hold`, so Fn alone still ends hands-free (§4), even one that has not started yet.
 - `pendingStart` is cleared on `CANCEL`, on `SESSION_ERROR`, and on entering `blocked`.
+
+**Reopened 2026-11-27 (B5).** `pendingStart` was a boolean. Fn+Space pressed within the second after a dictation stopped lost its `toggle` (ignored while busy) and then its queue (cleared by the `ptt_up`), so nothing recorded; if the insert finished between the key-down and the release, the drain started a _hold_ session that the release ended at once. Carrying the mode through the queue fixes both (docs/analysis-2026-11-27/04-bugs.md B5).
 
 **Why queue rather than drop:** dropping loses the user's intent silently, and the user is already speaking — this is the failure the Rust crate's superseding logic exists to prevent on the capture side (`pipeline.rs:50-63`).
 
