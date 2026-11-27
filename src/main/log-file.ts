@@ -29,28 +29,63 @@
  * file would grow for as long as the app is installed. One previous generation
  * is kept because the interesting thing usually happened just before the user
  * noticed, which may be before the current file started.
+ *
+ * ## Buffered, and quiet about repeats
+ *
+ * Lines are collected and written in one append every `FLUSH_INTERVAL_MS`,
+ * not one synchronous syscall per line on the thread that also services the
+ * hotkey pipe. An `error` line, and quit (`flush()`), write at once, so the
+ * last thing before a failure is on disk. A crash loses at most a quarter
+ * second of `info`.
+ *
+ * A line identical to the one before it — same level, scope, message and
+ * fields; only the timestamp differs — is counted rather than written, and
+ * a single "previous line repeated ×N" line follows when something else is
+ * logged, at quit, or once a minute while it lasts. One capture stderr
+ * message filled 77 % of both generations in a week and rotated every
+ * startup record away (analysis 2026-11-27, 03 #11).
  */
 
 import { appendFileSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import type { LogSink } from '@shared/logger.js';
+import type { LogRecord, LogSink } from '@shared/logger.js';
 
 /** Small enough to open in an editor, large enough to hold a day of dictation. */
 export const LOG_MAX_BYTES = 2 * 1024 * 1024;
 
+/** How long a line may wait in memory before it is written. */
+export const FLUSH_INTERVAL_MS = 250;
+
+/** A run of repeats is summarised at least this often while it lasts. */
+export const REPEAT_SUMMARY_MS = 60_000;
+
 export function logFilePath(logsDir: string): string {
   return join(logsDir, 'main.log');
 }
+
+/** A log sink that can be told to write everything it holds, now. */
+export type FileSink = LogSink & {
+  /** Synchronous. Call on quit; also closes any run of repeats. */
+  readonly flush: () => void;
+};
 
 /**
  * `logsDir` is `app.getPath('logs')`, which on macOS is
  * `~/Library/Logs/<productName>` — where a macOS user, and Console.app, already
  * look.
  */
-export function fileSink(logsDir: string): LogSink {
+export function fileSink(logsDir: string): FileSink {
   const path = logFilePath(logsDir);
   const previous = `${path}.1`;
   let broken = false;
+  let buffer: string[] = [];
+  let timer: NodeJS.Timeout | null = null;
+
+  /** The last line written, and how often it has repeated since. */
+  let last: { readonly key: string; readonly record: LogRecord } | null = null;
+  let repeats = 0;
+  let firstRepeatTs = '';
+  let lastRepeatTs = '';
 
   try {
     mkdirSync(logsDir, { recursive: true });
@@ -60,18 +95,79 @@ export function fileSink(logsDir: string): LogSink {
     broken = true;
   }
 
-  return (line) => {
-    if (broken) return;
+  const write = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    if (broken || buffer.length === 0) return;
+    const text = `${buffer.join('\n')}\n`;
+    buffer = [];
     try {
       rotateIfLarge(path, previous);
-      appendFileSync(path, `${line}\n`, 'utf8');
+      appendFileSync(path, text, 'utf8');
     } catch {
-      // Stop trying rather than failing on every line for the rest of the
+      // Stop trying rather than failing on every write for the rest of the
       // session. `emit()` already swallows sink exceptions, but a full disk
-      // would otherwise mean a syscall per log line for ever.
+      // would otherwise mean a syscall per flush for ever.
       broken = true;
     }
   };
+
+  const closeRepeats = (): void => {
+    if (last === null || repeats === 0) return;
+    buffer.push(repeatSummary(last.record, repeats, firstRepeatTs, lastRepeatTs));
+    repeats = 0;
+  };
+
+  const sink: LogSink = (line, record) => {
+    if (broken) return;
+    const key = repeatKey(record);
+    if (last !== null && last.key === key) {
+      if (repeats === 0) firstRepeatTs = record.ts;
+      repeats += 1;
+      lastRepeatTs = record.ts;
+      if (Date.parse(lastRepeatTs) - Date.parse(firstRepeatTs) >= REPEAT_SUMMARY_MS) {
+        closeRepeats();
+      }
+    } else {
+      closeRepeats();
+      last = { key, record };
+      buffer.push(line);
+    }
+
+    if (record.level === 'error') {
+      write();
+    } else if (timer === null && buffer.length > 0) {
+      timer = setTimeout(write, FLUSH_INTERVAL_MS);
+      timer.unref?.();
+    }
+  };
+
+  return Object.assign(sink, {
+    flush: (): void => {
+      closeRepeats();
+      write();
+    },
+  });
+}
+
+/** Everything that makes two records "the same line", i.e. all but the time. */
+function repeatKey(record: LogRecord): string {
+  return JSON.stringify([record.level, record.scope, record.msg, record.fields ?? null]);
+}
+
+/**
+ * Built from the level and scope of an already-redacted record and a count —
+ * never its message or fields — so it cannot carry anything the logger did
+ * not already scrub.
+ */
+function repeatSummary(record: LogRecord, times: number, from: string, to: string): string {
+  return JSON.stringify({
+    ts: to,
+    level: record.level,
+    scope: record.scope,
+    msg: `previous line repeated ×${String(times)}`,
+    fields: { times, from },
+  });
 }
 
 function rotateIfLarge(path: string, previous: string): void {

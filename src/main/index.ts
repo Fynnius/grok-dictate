@@ -76,6 +76,38 @@ function isAllowedExternalUrl(url: string): boolean {
   return url.startsWith('https://console.x.ai/') || url.startsWith('https://docs.x.ai/');
 }
 
+/**
+ * Time-to-ready, as one `startup timing` line per launch (03 #11): each phase
+ * in milliseconds since the process started. Logged when every phase has
+ * happened, or after `STARTUP_TIMING_WAIT_MS` with the missing ones as `null`
+ * — without Accessibility there is no event tap, ever.
+ */
+const STARTUP_PHASES = ['helperReady', 'eventTap', 'hudCreated', 'authReady'] as const;
+const STARTUP_TIMING_WAIT_MS = 15_000;
+
+function startupTimer(): { mark: (phase: (typeof STARTUP_PHASES)[number]) => void } {
+  const marks = new Map<string, number>();
+  let logged = false;
+  const report = (): void => {
+    if (logged) return;
+    logged = true;
+    clearTimeout(timer);
+    log.info(
+      'startup timing',
+      Object.fromEntries(STARTUP_PHASES.map((phase) => [`${phase}Ms`, marks.get(phase) ?? null])),
+    );
+  };
+  const timer = setTimeout(report, STARTUP_TIMING_WAIT_MS);
+  timer.unref();
+  return {
+    mark: (phase) => {
+      if (logged || marks.has(phase)) return;
+      marks.set(phase, Math.round(performance.now()));
+      if (marks.size === STARTUP_PHASES.length) report();
+    },
+  };
+}
+
 function main(): void {
   // One instance per user. Each instance spawns its own helper and event tap,
   // so a second copy (`open -n`, a build next to the installed app) turned one
@@ -103,7 +135,17 @@ function main(): void {
   // A packaged menu-bar app has no terminal, so stdout goes nowhere and the
   // only record of what happened would be gone. See `log-file.ts`.
   const logsDir = app.getPath('logs');
-  addLogSink(fileSink(logsDir));
+  const logFile = fileSink(logsDir);
+  addLogSink(logFile);
+  // The sink buffers for a quarter second; whatever it holds goes to disk
+  // before the process does. Idempotent, so both are safe.
+  app.on('will-quit', () => {
+    logFile.flush();
+  });
+  process.on('exit', () => {
+    logFile.flush();
+  });
+  const startup = startupTimer();
 
   const userDataDir = app.getPath('userData');
   const config = createConfigStore(userDataDir, log);
@@ -155,6 +197,12 @@ function main(): void {
   });
   const sound = createSound(log, () => hud.window);
   const { port: native, supervisor } = createNativeHelper(log);
+  supervisor.onFrame((frame) => {
+    if (frame.type === 'ready') startup.mark('helperReady');
+  });
+  native.onPermissions((permissions) => {
+    if (permissions.hotkeyActive) startup.mark('eventTap');
+  });
   const audio = createAudioSource(log, {
     micProcessing: () => config.get().micProcessing,
     preferBuiltInMic: () => config.get().preferBuiltInMic,
@@ -561,6 +609,7 @@ function main(): void {
 
   void app.whenReady().then(async () => {
     await hud.create();
+    startup.mark('hudCreated');
     ui.ready();
     // Before deciding whether to put a sign-in window in front of the user:
     // a token that expired while the app was closed is the CLI's to renew.
@@ -576,6 +625,7 @@ function main(): void {
     // Before `refresh`, whose `onChange` is what re-renders the tray.
     grokComSignedIn = await grokCom.hasSession();
     const status = await auth.refresh();
+    startup.mark('authReady');
     log.info('grok-dictate ready', {
       helper: native.isReady,
       configIssues: config.loadIssues.length,
