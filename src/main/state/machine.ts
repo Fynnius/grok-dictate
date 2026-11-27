@@ -207,6 +207,12 @@ export interface SessionContext {
   readonly liveHudText: boolean;
   readonly silenceGate: boolean;
   readonly muteWhileRecording: boolean;
+  /**
+   * This turn was cut off by Secure Input, which has since cleared while the
+   * turn was still finishing. It waits in `processing` and ends into History
+   * and ⌃⌘V — never typed, nothing on screen. See `finishCutOffTurn`.
+   */
+  readonly cutOffBySecureInput: boolean;
 }
 
 export interface Snapshot {
@@ -264,6 +270,7 @@ export const INITIAL_CONTEXT: SessionContext = {
   liveHudText: false,
   silenceGate: true,
   muteWhileRecording: true,
+  cutOffBySecureInput: false,
 };
 
 export const INITIAL_SNAPSHOT: Snapshot = { state: 'idle', ctx: INITIAL_CONTEXT };
@@ -494,6 +501,7 @@ function startSession(ctx: SessionContext, mode: SessionMode, env: MachineEnv): 
     liveHudText: env.liveHudText?.() ?? false,
     silenceGate: env.silenceGate?.() ?? true,
     muteWhileRecording: env.muteWhileRecording?.() ?? true,
+    cutOffBySecureInput: false,
     // The frame below counts: the first `LEVEL` of a turn arrives ~100 ms later
     // and has nothing to add to it.
     hudFrameAt: startedAt,
@@ -539,7 +547,8 @@ function enterBlocked(snapshot: Snapshot, holder: SecureInputHolder | null): Ste
   }
   // A turn in flight is being taken away mid-sentence: take its pill down and
   // say so by ear. The menu bar explains why.
-  const interrupted = state === 'recording' || state === 'processing';
+  // A cut-off turn still finishing was taken away once already.
+  const interrupted = state === 'recording' || (state === 'processing' && !ctx.cutOffBySecureInput);
   if (interrupted) {
     effects.push({ type: 'hud', view: { kind: 'hidden' } });
     effects.push({ type: 'cue', cue: 'error' });
@@ -1001,6 +1010,64 @@ function endTurn(ctx: SessionContext, durationSec: number | null, env: MachineEn
 }
 
 /**
+ * End a turn that Secure Input cut off, after Secure Input has cleared
+ * (2026-11-27, docs/analysis-2026-11-27/04-bugs.md B4).
+ *
+ * The same outcome as the turn ending while still `blocked` (§8): the words go
+ * to History and ⌃⌘V, the interim tail labelled (§10), nothing is typed and
+ * nothing goes on screen. The user did not ask for this text to land wherever
+ * focus is now; they were typing a password when it was cut off. A failure
+ * keeps what there is the same way `blocked` does. A press queued while the
+ * turn finished then starts, as after any insert (§5).
+ */
+function finishCutOffTurn(
+  ctx: SessionContext,
+  durationSec: number | null,
+  error: AppError | null,
+  env: MachineEnv,
+): Step {
+  const withDuration: SessionContext = { ...ctx, durationSec };
+  const { text, unconfirmedTail } = salvage(withDuration);
+  const effects: Effect[] = [];
+  if (error !== null) {
+    effects.push({
+      type: 'log',
+      level: 'warn',
+      message: `error while finishing a turn Secure Input cut off: ${error.message}`,
+    });
+  }
+  if (text.length > 0 || error !== null) {
+    effects.push(
+      ...appendHistory(withDuration, {
+        text,
+        durationSec,
+        frontmostBundleId: ctx.targetBundleId,
+        frontmostName: ctx.targetName,
+        tier: 'none',
+        inserted: false,
+        unconfirmedTail,
+        ...(error === null ? {} : { transcribeError: error.message }),
+      }),
+    );
+  }
+  const cleared: SessionContext = {
+    ...withDuration,
+    sessionId: null,
+    committed: [],
+    interim: '',
+    pendingStart: null,
+    cutOffBySecureInput: false,
+    lastTranscript: text.length > 0 ? text : ctx.lastTranscript,
+  };
+  if (ctx.pendingStart !== null) {
+    const started = startSession(cleared, ctx.pendingStart, env);
+    return { snapshot: started.snapshot, effects: [...effects, ...started.effects] };
+  }
+  effects.push({ type: 'tray', state: 'idle', secureInput: false });
+  return step('idle', cleared, effects);
+}
+
+/**
  * A key event while `processing` or `inserting` — the queue of §5.
  *
  * Fn+Space is three frames (§4). Its `ptt_down` queues a hold, its `toggle`
@@ -1063,6 +1130,30 @@ export function reduce(snapshot: Snapshot, event: SessionEvent, env: MachineEnv)
         return updateBlockedHolder(snapshot, holder);
       }
       return enterBlocked(snapshot, holder);
+    }
+    if (state === 'blocked' && ctx.sessionId !== null) {
+      // The turn Secure Input cut off has not ended yet. Going to `idle` here
+      // dropped its session id, so the `TURN_ENDED` that followed was stale
+      // and the transcript vanished — no row, no ⌃⌘V (04-bugs.md B4, §9.7).
+      // Wait for it instead; `finishCutOffTurn` keeps it without typing it.
+      return step(
+        'processing',
+        {
+          ...ctx,
+          secureInput: false,
+          pendingStart: null,
+          secureInputHolder: null,
+          cutOffBySecureInput: true,
+        },
+        [
+          { type: 'tray', state: 'processing', secureInput: false },
+          {
+            type: 'log',
+            level: 'info',
+            message: 'Secure Input cleared before the cut-off turn ended — waiting for it',
+          },
+        ],
+      );
     }
     if (state === 'blocked') {
       // Nothing of ours is on screen to dismiss: Secure Input lives in the menu
@@ -1340,10 +1431,14 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
       );
 
     case 'TURN_ENDED':
-      return endTurn(ctx, event.durationSec, env);
+      return ctx.cutOffBySecureInput
+        ? finishCutOffTurn(ctx, event.durationSec, null, env)
+        : endTurn(ctx, event.durationSec, env);
 
     case 'TRANSCRIPT_INTERIM': {
       const next = { ...ctx, interim: event.text };
+      // A cut-off turn has nothing on screen and gets nothing now (§8).
+      if (ctx.cutOffBySecureInput) return step('processing', next, []);
       return step('processing', next, [{ type: 'hud', view: processingView() }]);
     }
 
@@ -1379,7 +1474,9 @@ function reduceProcessing(snapshot: Snapshot, event: PostSecureEvent, env: Machi
       return queuePress(snapshot, event);
 
     case 'SESSION_ERROR':
-      return toIdleWithError(ctx, event.error);
+      return ctx.cutOffBySecureInput
+        ? finishCutOffTurn(ctx, ctx.durationSec, event.error, env)
+        : toIdleWithError(ctx, event.error);
 
     case 'FRONTMOST':
       return step(
@@ -1566,6 +1663,15 @@ function reduceBlocked(snapshot: Snapshot, event: PostSecureEvent, env: MachineE
     case 'INSERT_RESULT':
       return finishInsert(snapshot, event.outcome, env);
 
+    case 'SILENCE_GATED':
+      // The orchestrator dropped the cut-off take as a silent tap and aborted
+      // its turn: no `TURN_ENDED` is coming, and there are no words to keep
+      // (the gate requires none). Let the session go, or clearing Secure Input
+      // would wait for a turn that no longer exists.
+      return step('blocked', { ...ctx, sessionId: null, committed: [], interim: '' }, [
+        { type: 'log', level: 'info', message: 'silence gate dropped a short silent tap' },
+      ]);
+
     case 'SESSION_ERROR': {
       // A turn that dies while blocked used to have everything it had produced
       // cleared with nothing but a log line — the same silent loss as BUG-3,
@@ -1608,7 +1714,6 @@ function reduceBlocked(snapshot: Snapshot, event: PostSecureEvent, env: MachineE
     case 'RECORDING_CAP_REACHED':
     case 'LEVEL':
     case 'TICK':
-    case 'SILENCE_GATED':
     case 'CAPTURE_DEVICE':
       return ignored(snapshot, 'not meaningful while blocked', event);
   }

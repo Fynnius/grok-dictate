@@ -10,6 +10,8 @@
 2. `SILENCE_GATED` — an orchestrator-injected event after drain, when the utterance was short _and_ silent _and_ no partial text arrived. `processing` → `idle` with `abort_stt` and `hud(hidden)`, not an error. Distinct from `NO_SPEECH_TIMEOUT_MS`.
 3. `liveHudText` is snapshotted per turn like `repairSeams`. Off blanks `HudView.interim` on the way out; the context still keeps the real preview for salvage and the silence gate.
 
+**Reopened 2026-11-27** by `docs/analysis-2026-11-27/`: `pendingStart` carries a mode (§5), and four fixes are written up in §15.
+
 **Phase 5 changed four things**, each because the integration found the original wrong rather than incomplete:
 
 1. `TURN_ENDED` in `recording` now emits `stop_capture`. It did not, so a turn the server ended while the key was still held left the microphone open — the macOS orange indicator lit through insertion and beyond, and the elapsed and cap timers still running.
@@ -46,6 +48,7 @@ State names are exported from [`events.ts`](./events.ts) as `SessionState` so th
   ┌─────────┐
   │ blocked │  ◀── secure_input=true, from ANY state
   └─────────┘  ──▶ idle, on secure_input=false
+               ──▶ processing instead, if its turn is still finishing (§15.4)
                refuses ptt_down / toggle / retry_insert
 ```
 
@@ -109,20 +112,21 @@ Carried alongside the state; not part of it.
 
 ### From `processing`
 
-| Event                                   | →            | Effects                                                                       |
-| --------------------------------------- | ------------ | ----------------------------------------------------------------------------- |
-| `TRANSCRIPT_FINAL`                      | `processing` | append to `committed`; **no insert, no HUD frame** — see §12                  |
-| `TRANSCRIPT_INTERIM`                    | `processing` | `hud(processing)`                                                             |
-| `TURN_ENDED` with `committed` non-empty | `inserting`  | `insert(committed, targetBundleId)`; an uncovered interim tail is kept, §15.2 |
-| `TURN_ENDED` with `committed` empty     | `idle`       | `hud(error "no speech detected")`                                             |
-| `CANCEL`                                | `idle`       | `abort_stt`, `unmute_output`, `hud(hidden)`                                   |
-| `SILENCE_GATED`                         | `idle`       | `abort_stt`, `hud(hidden)` — a short silent tap; not an error                 |
-| `PTT_DOWN`                              | `processing` | `pendingStart = hold` — see §5                                                |
-| `PTT_UP`                                | `processing` | clears a `pendingStart` of `hold`; a queued `toggle` stays                    |
-| `TOGGLE` with `pendingStart = hold`     | `processing` | `pendingStart = toggle` — Fn+Space while busy, §5                             |
-| `TOGGLE` otherwise                      | —            | the Space after an Fn that stopped hands-free (§4), or the pill's ✓           |
-| `SECURE_INPUT(true)`                    | `blocked`    | the in-flight turn still lands in `blocked` and in history, never inserted    |
-| `SESSION_ERROR`                         | `idle`       | see §10                                                                       |
+| Event                                             | →            | Effects                                                                                                                 |
+| ------------------------------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `TRANSCRIPT_FINAL`                                | `processing` | append to `committed`; **no insert, no HUD frame** — see §12                                                            |
+| `TRANSCRIPT_INTERIM`                              | `processing` | `hud(processing)`                                                                                                       |
+| `TURN_ENDED` with `committed` non-empty           | `inserting`  | `insert(committed, targetBundleId)`; an uncovered interim tail is kept, §15.2                                           |
+| `TURN_ENDED` with `committed` empty               | `idle`       | `hud(error "no speech detected")`                                                                                       |
+| `CANCEL`                                          | `idle`       | `abort_stt`, `unmute_output`, `hud(hidden)`                                                                             |
+| `SILENCE_GATED`                                   | `idle`       | `abort_stt`, `hud(hidden)` — a short silent tap; not an error                                                           |
+| `PTT_DOWN`                                        | `processing` | `pendingStart = hold` — see §5                                                                                          |
+| `PTT_UP`                                          | `processing` | clears a `pendingStart` of `hold`; a queued `toggle` stays                                                              |
+| `TOGGLE` with `pendingStart = hold`               | `processing` | `pendingStart = toggle` — Fn+Space while busy, §5                                                                       |
+| `TOGGLE` otherwise                                | —            | the Space after an Fn that stopped hands-free (§4), or the pill's ✓                                                     |
+| `SECURE_INPUT(true)`                              | `blocked`    | the in-flight turn still lands in `blocked` and in history, never inserted                                              |
+| `SESSION_ERROR`                                   | `idle`       | see §10                                                                                                                 |
+| any of the above, for a turn Secure Input cut off |              | `TURN_ENDED` / `SESSION_ERROR` end it as in `blocked`, no insert and no HUD; `TRANSCRIPT_INTERIM` draws nothing — §15.4 |
 
 ### From `inserting`
 
@@ -142,16 +146,18 @@ Carried alongside the state; not part of it.
 
 ### From `blocked`
 
-| Event                 | →         | Effects                                                                                               |
-| --------------------- | --------- | ----------------------------------------------------------------------------------------------------- |
-| `SECURE_INPUT(false)` | `idle`    | `hud(hidden)`, `tray(idle)`; `pendingStart` cleared                                                   |
-| `PTT_DOWN` / `TOGGLE` | `blocked` | **refused**; `cue(error)` — no HUD view, §8                                                           |
-| `RETRY_INSERT`        | `blocked` | refused — see §8                                                                                      |
-| `INSERT_TEXT`         | `blocked` | refused — every insertion path is, without exception                                                  |
-| `TRANSCRIPT_FINAL`    | `blocked` | appended to `committed`                                                                               |
-| `TURN_ENDED`          | `blocked` | `history_append(inserted:false)`, set `lastTranscript` — including the interim tail, §10; no HUD view |
-| `SESSION_ERROR`       | `blocked` | `history_append(inserted:false)` and set `lastTranscript` — §10                                       |
-| `INSERT_RESULT`       | `blocked` | an insert that was already in flight completes normally and is recorded                               |
+| Event                                                       | →            | Effects                                                                                               |
+| ----------------------------------------------------------- | ------------ | ----------------------------------------------------------------------------------------------------- |
+| `SECURE_INPUT(false)`                                       | `idle`       | `hud(hidden)`, `tray(idle)`; `pendingStart` cleared                                                   |
+| `SECURE_INPUT(false)` with the cut-off turn still finishing | `processing` | `tray(processing)`, nothing on screen; the turn ends into history, never typed — §15.4                |
+| `PTT_DOWN` / `TOGGLE`                                       | `blocked`    | **refused**; `cue(error)` — no HUD view, §8                                                           |
+| `RETRY_INSERT`                                              | `blocked`    | refused — see §8                                                                                      |
+| `INSERT_TEXT`                                               | `blocked`    | refused — every insertion path is, without exception                                                  |
+| `TRANSCRIPT_FINAL`                                          | `blocked`    | appended to `committed`                                                                               |
+| `TURN_ENDED`                                                | `blocked`    | `history_append(inserted:false)`, set `lastTranscript` — including the interim tail, §10; no HUD view |
+| `SESSION_ERROR`                                             | `blocked`    | `history_append(inserted:false)` and set `lastTranscript` — §10                                       |
+| `INSERT_RESULT`                                             | `blocked`    | an insert that was already in flight completes normally and is recorded                               |
+| `SILENCE_GATED`                                             | `blocked`    | the cut-off take was a silent tap; its session is let go, so clearing has no turn to wait for         |
 
 ---
 
@@ -329,7 +335,7 @@ Two deliberate trades. The unconfirmed pill plays **no error cue**: verification
 
 ## 15. The 2026-11-27 analysis
 
-`docs/analysis-2026-11-27/` reopened this contract for the fixes below. None of them changes the diagram.
+`docs/analysis-2026-11-27/` reopened this contract for the fixes below, and for the `pendingStart` mode in §5. Only §15.4 adds an edge to the diagram: `blocked` → `processing`.
 
 ### 15.1 The silent-microphone hint names the device that recorded
 
@@ -352,3 +358,16 @@ A turn whose `committed` is empty still ends in the no-speech error, even with i
 Only the helper reports Fn. When it exits and the supervisor restarts it, a hold in progress has lost its `ptt_up`: the new helper starts with Fn up, so the release produces no frame, and the turn stayed in `recording` with the microphone open, output muted and Esc held until `MAX_RECORDING_MS` (04-bugs.md B3).
 
 The composition root calls `Orchestrator.helperRestarting()` on every restartable exit. In `recording` with `mode=hold`, or with `pendingStart = hold`, it dispatches `PTT_UP`. The turn ends as a release, not a cancel, so what was said is still typed. A queued hold is cleared the same way, because its drain would start a recording no release could end. Hands-free needs no key held and is left alone. The reducer is unchanged: this is a `PTT_UP` like any other.
+
+### 15.4 Secure Input clearing before the cut-off turn ends
+
+Entering `blocked` from `recording` stops capture and finishes the turn, and keeps its `sessionId` so the transcript lands in `blocked` (§8). `SECURE_INPUT(false)` used to go to `idle` with `sessionId: null` regardless. When it cleared before the turn ended (the helper polls every second, and finishing can take up to `FINISH_TIMEOUT_MS`), the late `TURN_ENDED` or `SESSION_ERROR` was stale and dropped. There was no history row and no ⌃⌘V, which broke §9.7 (04-bugs.md B4).
+
+With the turn still in flight, clearing now goes to `processing` with `cutOffBySecureInput` set, instead of `idle`:
+
+- `TURN_ENDED` and `SESSION_ERROR` end it exactly as `blocked` would: a history row with `inserted: false` (the interim tail labelled, §10; the error in `transcribeError`), `lastTranscript` set, **no insert and nothing on screen**. The user was typing a password when it was cut off and did not ask for it to land wherever focus is now.
+- `TRANSCRIPT_INTERIM` draws no HUD frame.
+- A press made meanwhile is queued (§5) and starts once the turn has ended. The wait is usually a few hundred milliseconds, because finishing began when Secure Input arrived.
+- Esc cancels it like any processing turn. Secure Input returning goes back to `blocked` without a second error cue.
+
+The turn always ends: the STT client's finish timeout and liveness watchdog both apply (§12). One gap had to be closed for that to hold. A cut-off take the orchestrator's silence gate drops has its turn aborted, so no `TURN_ENDED` follows. `SILENCE_GATED` in `blocked` therefore now lets the session go; it was ignored before.

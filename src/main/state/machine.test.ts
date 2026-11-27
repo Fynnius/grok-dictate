@@ -727,6 +727,105 @@ describe('Secure Input (contract §8, )', () => {
   });
 
   /**
+   * B4: Secure Input clears *before* the cut-off turn ends. Going to `idle`
+   * dropped the session id, so the late `TURN_ENDED` was stale and the
+   * transcript vanished — no row, no ⌃⌘V.
+   */
+  describe('clearing before the cut-off turn ends (B4)', () => {
+    const CUT_OFF_AND_CLEARED: readonly SessionEvent[] = [
+      { type: 'PTT_DOWN', ts: 1 },
+      { type: 'TRANSCRIPT_FINAL', sessionId: 's1', text: 'Erster Teil.' },
+      { type: 'TRANSCRIPT_INTERIM', sessionId: 's1', text: 'und der Rest' },
+      { type: 'SECURE_INPUT', enabled: true },
+      { type: 'SECURE_INPUT', enabled: false },
+    ];
+
+    it('waits for the turn, with nothing on screen', () => {
+      const { snapshot, effects } = run(CUT_OFF_AND_CLEARED);
+      expect(snapshot.state).toBe('processing');
+      expect(snapshot.ctx.sessionId).toBe('s1');
+      expect(huds(effects)).toEqual([]);
+      expect(trays(effects).at(-1)).toMatchObject({ state: 'processing', secureInput: false });
+    });
+
+    it('keeps the late transcript in history and on ⌃⌘V, never typed', () => {
+      const { snapshot, all, effects } = run([
+        ...CUT_OFF_AND_CLEARED,
+        { type: 'TRANSCRIPT_INTERIM', sessionId: 's1', text: 'und der ganze Rest' },
+        { type: 'TURN_ENDED', sessionId: 's1', durationSec: 3 },
+      ]);
+      expect(snapshot.state).toBe('idle');
+      expect(inserts(all)).toHaveLength(0);
+      expect(histories(all)).toHaveLength(1);
+      expect(histories(all)[0]?.entry).toMatchObject({
+        text: 'Erster Teil. Und der ganze Rest',
+        inserted: false,
+        tier: 'none',
+        unconfirmedTail: true,
+        durationSec: 3,
+      });
+      expect(snapshot.ctx.lastTranscript).toBe('Erster Teil. Und der ganze Rest');
+      // The cut-off took the pill down, and nothing came back after it.
+      expect(huds(all).at(-1)?.view.kind).toBe('hidden');
+      expect(trays(effects).at(-1)).toMatchObject({ state: 'idle', secureInput: false });
+    });
+
+    it('keeps what there is when the turn fails instead', () => {
+      const { snapshot, all, effects } = run([
+        ...CUT_OFF_AND_CLEARED,
+        {
+          type: 'SESSION_ERROR',
+          sessionId: 's1',
+          error: appError('stt_connect', 'The link dropped.', null),
+        },
+      ]);
+      expect(snapshot.state).toBe('idle');
+      expect(inserts(all)).toHaveLength(0);
+      expect(histories(all)[0]?.entry).toMatchObject({
+        inserted: false,
+        transcribeError: 'The link dropped.',
+      });
+      expect(snapshot.ctx.lastTranscript).toBe('Erster Teil. Und der Rest');
+      expect(huds(effects)).toEqual([]);
+    });
+
+    it('queues a press made while it finishes, and starts it afterwards in its mode', () => {
+      const { snapshot } = run([
+        ...CUT_OFF_AND_CLEARED,
+        { type: 'PTT_DOWN', ts: 10 },
+        { type: 'TOGGLE', ts: 11 },
+        { type: 'PTT_UP', ts: 12 },
+        { type: 'TURN_ENDED', sessionId: 's1', durationSec: 3 },
+      ]);
+      expect(snapshot.state).toBe('recording');
+      expect(snapshot.ctx.sessionId).toBe('s2');
+      expect(snapshot.ctx.mode).toBe('toggle');
+      expect(snapshot.ctx.cutOffBySecureInput).toBe(false);
+    });
+
+    it('does not wait for a take the silence gate already dropped', () => {
+      const { snapshot } = run([
+        { type: 'PTT_DOWN', ts: 1 },
+        { type: 'SECURE_INPUT', enabled: true },
+        { type: 'SILENCE_GATED', sessionId: 's1' },
+        { type: 'SECURE_INPUT', enabled: false },
+      ]);
+      expect(snapshot.state).toBe('idle');
+      expect(snapshot.ctx.sessionId).toBeNull();
+    });
+
+    it('does not cue the interruption twice if Secure Input returns meanwhile', () => {
+      const { snapshot, effects } = run([
+        ...CUT_OFF_AND_CLEARED,
+        { type: 'SECURE_INPUT', enabled: true },
+      ]);
+      expect(snapshot.state).toBe('blocked');
+      expect(kinds(effects)).not.toContain('cue');
+      expect(huds(effects)).toEqual([]);
+    });
+  });
+
+  /**
    * Secure Input never puts anything on screen (2026-10-15): it turns on
    * whenever a password field has focus, and a message there covered whatever
    * the user was looking at. The menu bar carries it — the tray icon and its
